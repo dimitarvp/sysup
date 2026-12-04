@@ -1,0 +1,12 @@
+[package]
+name = "sysup"
+version = "0.1.0"
+edition = "2024"
+description = "Moves an Arch workstation's dated package snapshot a week behind Arch and updates its Flatpak programs, holding what needs a human look"
+publish = false
+
+[dependencies]
+jiff = "1.1.0"
+roxmltree = "0.21.2"
+rustix = { version = "1.1.6", features = ["process"] }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls", "platform-verifier"] }

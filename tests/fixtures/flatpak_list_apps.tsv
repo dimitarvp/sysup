@@ -1,0 +1,5 @@
+org.example.LocalBuild	local-origin	user	master	x86_64	0123456789ab
+com.slack.Slack	flathub	system	stable	x86_64	68a211b985ad
+org.electronjs.Electron2.BaseApp	flathub	system	25.08	x86_64	cd83a25d32ae
+org.mozilla.firefox	flathub	system	stable	x86_64	d057114ba98d
+org.telegram.desktop	flathub	system	stable	x86_64	fb5b53c75600

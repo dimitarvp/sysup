@@ -1,0 +1,35 @@
+[Application]
+name=org.telegram.desktop
+runtime=org.gnome.Platform/x86_64/51
+sdk=org.gnome.Sdk/x86_64/51
+command=Telegram
+
+[Context]
+shared=ipc;network;
+sockets=fallback-x11;pulseaudio;wayland;
+devices=all;
+unset-environment=QT_PLUGIN_PATH;
+
+[Session Bus Policy]
+org.kde.StatusNotifierWatcher=talk
+org.freedesktop.Notifications=talk
+org.gnome.Mutter.IdleMonitor=talk
+com.canonical.AppMenu.Registrar=talk
+org.ayatana.indicator.application=talk
+com.canonical.indicator.application=talk
+org.sigxcpu.Feedback=talk
+
+[System Bus Policy]
+org.freedesktop.login1=talk
+org.bluez=talk
+
+[Environment]
+QT_PLUGIN_PATH=
+
+[Extension org.telegram.desktop.Debug]
+directory=lib/debug
+autodelete=true
+no-autodownload=true
+
+[Build]
+built-extensions=org.telegram.desktop.Debug;org.telegram.desktop.Sources;

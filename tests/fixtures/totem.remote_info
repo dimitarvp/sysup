@@ -1,0 +1,19 @@
+
+Videos - Play movies
+
+            ID: org.gnome.Totem
+           Ref: app/org.gnome.Totem/x86_64/stable
+          Arch: x86_64
+        Branch: stable
+       Version: 43.2
+       License: GPL-2.0+
+    Collection: org.flathub.Stable
+ Download Size: 28.8 MB
+Installed Size: 83.0 MB
+       Runtime: org.gnome.Platform/x86_64/50
+           Sdk: org.gnome.Sdk/x86_64/50
+
+        Commit: 17ac1dd4fe88c464359f5b5387910d47fbabc26e97fc7eefc5d0ea320306299e
+        Parent: 3570bb4ef19ef5015e6442455f3770c0b94b8f106d61a3279a9c8767d7233b0a
+       Subject: Drop unnecessary dri permission (9a8fbc74b191)
+          Date: 2026-10-28 06:58:43 +0000

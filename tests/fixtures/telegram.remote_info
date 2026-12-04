@@ -1,0 +1,19 @@
+
+Telegram - New era of messaging
+
+            ID: org.telegram.desktop
+           Ref: app/org.telegram.desktop/x86_64/stable
+          Arch: x86_64
+        Branch: stable
+       Version: 7.4.4
+       License: GPL-3.0
+    Collection: org.flathub.Stable
+ Download Size: 126.2 MB
+Installed Size: 278.6 MB
+       Runtime: org.gnome.Platform/x86_64/51
+           Sdk: org.gnome.Sdk/x86_64/51
+
+        Commit: fb5b53c756006d991e343322553e9f58b8bc1dbdd2cd67ff69acef4aa4e7d651
+        Parent: 9fe9eee3feeca8ea6030d351c191dc5f58b4d4486991a95643fe225857124d14
+       Subject: Update Rust sources (313da642e096)
+          Date: 2026-12-04 11:16:48 +0000

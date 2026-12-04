@@ -1,0 +1,13 @@
+            ID: org.freedesktop.Platform
+           Ref: runtime/org.freedesktop.Platform/x86_64/22.08
+          Arch: x86_64
+        Branch: 22.08
+    Collection: org.flathub.Stable
+ Download Size: 216.2 MB
+Installed Size: 579.8 MB
+
+        Commit: 3d0b38322321c84225dc80eca54cba6114293583640f87e096e81d0c2fedc853
+        Parent: 89f5b42b081f8cfcf7fbb1d858b82af06fe19681e6f6ea4c3b769dcb6c1ac295
+   End-of-life: org.freedesktop.Platform 22.08 is no longer receiving fixes and…
+       Subject: freedesktop-sdk-22.08.28-0-g75d54de414e53a53145cf76b1f348031ea9875c9
+          Date: 2025-09-08 17:16:54 +0000

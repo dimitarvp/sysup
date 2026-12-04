@@ -1,0 +1,10 @@
+org.freedesktop.Platform	flathub	system	25.08	x86_64	d7954c51f78a
+org.freedesktop.Platform.GL.default	flathub	system	25.08	x86_64	faea141e54b9
+org.freedesktop.Platform.GL.default	flathub	system	25.08-extra	x86_64	ea550d0bdbaa
+org.freedesktop.Platform.GL.default	flathub	system	26.08	x86_64	6e13eeacd3ed
+org.freedesktop.Platform.GL.default	flathub	system	26.08-extra	x86_64	1e76ee77484e
+org.freedesktop.Platform.codecs-extra	flathub	system	25.08-extra	x86_64	3bf3b955b022
+org.freedesktop.Platform.codecs-extra	flathub	system	26.08-extra	x86_64	489bb3dc0967
+org.freedesktop.Sdk	flathub	system	25.08	x86_64	d37a58bd1c91
+org.gnome.Platform	flathub	system	51	x86_64	b0baa6512906
+org.gtk.Gtk3theme.Breeze	flathub	system	3.22	x86_64	1e317026af47

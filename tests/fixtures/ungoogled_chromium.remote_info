@@ -1,0 +1,16 @@
+                ID: com.github.Eloston.UngoogledChromium
+               Ref: app/com.github.Eloston.UngoogledChromium/x86_64/stable
+              Arch: x86_64
+            Branch: stable
+        Collection: org.flathub.Stable
+     Download Size: 812.8 kB
+    Installed Size: 900.6 kB
+           Runtime: org.freedesktop.Platform/x86_64/23.08
+               Sdk: org.freedesktop.Sdk/x86_64/23.08
+
+            Commit: efad2a91d2606a50a2801f2ea18e4bba0bceb68e991719e6f73dda95897…
+            Parent: f6fdb99b632f20fe183d904d5ce4b43af0a9e1a5871f81a02ca15aced0a…
+       End-of-life: The application has been renamed to io.github.ungoogled_sof…
+End-of-life-rebase: app/io.github.ungoogled_software.ungoogled_chromium/x86_64/…
+           Subject: Remove trailing period in heading and don't use hyperlinks in message (6b930cee)
+              Date: 2024-05-23 14:33:28 +0000

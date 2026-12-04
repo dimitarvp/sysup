@@ -1,0 +1,19 @@
+
+Firefox - Fast, Private & Safe Web Browser
+
+            ID: org.mozilla.firefox
+           Ref: app/org.mozilla.firefox/x86_64/stable
+          Arch: x86_64
+        Branch: stable
+       Version: 161.0.1
+       License: MPL-2.0
+    Collection: org.flathub.Stable
+ Download Size: 131.3 MB
+Installed Size: 349.2 MB
+       Runtime: org.freedesktop.Platform/x86_64/25.08
+           Sdk: org.freedesktop.Sdk/x86_64/25.08
+
+        Commit: d057114ba98de1ba7b319e014134e7b732ba75986589a1c96a882f00b791d172
+        Parent: b8dd418bd71860acb006d755db5b47184d7b88a6dea4f626dc52a1dc5f2dc96e
+       Subject: Export org.mozilla.firefox
+          Date: 2026-12-02 14:10:22 +0000

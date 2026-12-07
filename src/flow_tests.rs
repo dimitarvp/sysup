@@ -1,16 +1,22 @@
-//! The five commands from start to end, on a made-up machine.
+//! The commands from start to end, on a made-up machine.
 
+mod package;
 mod review_a;
 mod review_b;
 mod review_c;
+mod review_package;
 mod review_r2;
 
-use crate::host::{Call, Host};
+use crate::host::{Call, FetchFailure, Fetched, Host, OutputFailure};
 use crate::server_list::{NEW_PATH, PATH};
 use crate::{Error, Exit, printable, run};
 use jiff::civil::{Date, date};
+use jiff::tz::{Offset, TimeZone};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+/// The made-up machine's folder for fetched files.
+const FETCHED: &str = "/cache/sysup/package";
 
 const SERVER_LIST: &str = include_str!("../tests/fixtures/server_list");
 const FEED: &str = include_str!("../tests/fixtures/news_feed.xml");
@@ -80,10 +86,21 @@ struct FakeHost {
     /// Every read of a file, call, request and write, in order.
     log: RefCell<Vec<String>>,
     said: RefCell<Vec<String>>,
+    /// The bodies of `fetch` answers, by URL; an error is no answer. A URL not listed panics.
+    bodies: HashMap<String, Result<Vec<u8>, String>>,
+    /// Why the folder for fetched files cannot take a file, when it cannot.
+    store_fails: Option<String>,
+    /// Why the repository's certificate is not accepted, when it is not.
+    certificate_fails: Option<String>,
+    /// The fetched files that cannot be removed, by name.
+    remove_fails: Vec<String>,
+    /// The files in the folder for fetched files, by name.
+    fetched: RefCell<BTreeMap<String, Vec<u8>>>,
 }
 
 impl FakeHost {
-    /// Today 2026-12-05 (target 2026/11/28, a day after the saved server list), all news read, the snapshot there.
+    /// Today 2026-12-05 (target 2026/11/28, a day after the saved server list) at +02:00, all news
+    /// read, the snapshot there.
     fn new() -> FakeHost {
         FakeHost {
             today: date(2026, 12, 5),
@@ -99,6 +116,11 @@ impl FakeHost {
             move_writes: None,
             log: RefCell::new(Vec::new()),
             said: RefCell::new(Vec::new()),
+            bodies: HashMap::new(),
+            store_fails: None,
+            certificate_fails: None,
+            remove_fails: Vec::new(),
+            fetched: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -194,6 +216,15 @@ impl Host for FakeHost {
         out.map_err(|why| printable(&why))
     }
 
+    /// The answer of `output`, more than the limit when it is longer.
+    fn output_up_to(&self, call: &Call, limit: u64) -> Result<String, OutputFailure> {
+        let text = self.output(call).map_err(OutputFailure::ProgramFailed)?;
+        if text.len() as u64 > limit {
+            return Err(OutputFailure::MoreThanLimit);
+        }
+        Ok(text)
+    }
+
     fn run(&self, call: &Call) -> Result<(), String> {
         let words = call.to_string();
         self.note(words.clone());
@@ -217,6 +248,42 @@ impl Host for FakeHost {
             let written = self.install_writes.as_deref().unwrap_or(input);
             *self.second.borrow_mut() = Some(written.to_string());
         }
+        Ok(())
+    }
+
+    fn time_zone(&self) -> TimeZone {
+        TimeZone::fixed(Offset::constant(2))
+    }
+
+    fn fetch(&self, url: &str, name: &str, limit: u64) -> Result<Fetched, FetchFailure> {
+        self.note(format!("fetch {url} -> {name}"));
+        if let Some(why) = &self.store_fails {
+            return Err(FetchFailure::NotStored(why.clone()));
+        }
+        if let Some(why) = &self.certificate_fails {
+            return Err(FetchFailure::CertificateNotAccepted(why.clone()));
+        }
+        let Some(body) = self.bodies.get(url) else {
+            panic!("no answer for: {url}");
+        };
+        let body = body.clone().map_err(FetchFailure::NoAnswer)?;
+        let kept: Vec<u8> = body.into_iter().take(limit as usize + 1).collect();
+        let size = kept.len() as u64;
+        self.fetched.borrow_mut().insert(name.to_string(), kept);
+        Ok(Fetched {
+            path: format!("{FETCHED}/{name}"),
+            size,
+        })
+    }
+
+    fn remove_fetched(&self, name: &str) -> Result<(), String> {
+        self.note(format!("remove {name}"));
+        if self.remove_fails.iter().any(|n| n == name) {
+            return Err(format!(
+                "could not remove {FETCHED}/{name} (Permission denied)"
+            ));
+        }
+        self.fetched.borrow_mut().remove(name);
         Ok(())
     }
 }
@@ -671,11 +738,23 @@ fn a_mark_file_that_cannot_be_read_counts_as_nothing_read_with_a_note() {
         fn output(&self, call: &Call) -> Result<String, String> {
             self.0.output(call)
         }
+        fn output_up_to(&self, call: &Call, limit: u64) -> Result<String, OutputFailure> {
+            self.0.output_up_to(call, limit)
+        }
         fn run(&self, call: &Call) -> Result<(), String> {
             self.0.run(call)
         }
         fn run_with_input(&self, call: &Call, input: &str) -> Result<(), String> {
             self.0.run_with_input(call, input)
+        }
+        fn time_zone(&self) -> TimeZone {
+            self.0.time_zone()
+        }
+        fn fetch(&self, url: &str, name: &str, limit: u64) -> Result<Fetched, FetchFailure> {
+            self.0.fetch(url, name, limit)
+        }
+        fn remove_fetched(&self, name: &str) -> Result<(), String> {
+            self.0.remove_fetched(name)
         }
     }
     let host = Unreadable(FakeHost::new());

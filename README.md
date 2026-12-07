@@ -2,7 +2,9 @@
 
 `sysup` keeps an Arch Linux workstation a week behind Arch without anyone moving dates by
 hand, and updates its Flatpak programs while holding back any program whose new build's
-permissions are not exactly those of the installed one.
+permissions are not exactly those of the installed one. It also updates single packages from a
+pacman repository that is not on the system's list, each checked against that repository's
+list and its maker's signature.
 
 It is for a machine whose pacman server list (`/etc/pacman.d/mirrorlist`) names exactly one
 server: the [Arch Linux Archive](https://archive.archlinux.org/)'s snapshot of one day, such as
@@ -23,14 +25,15 @@ moves the day in that line; pacman does the rest.
 | `sysup status` | Says what `day` and `flatpak` would do; changes nothing and calls no `sudo` | `packages: the snapshot day would move 2026/11/27 -> 2026/11/28` |
 | `sysup news` | Prints the unread items of Arch's news feed, oldest first | `== 2026-10-21  Update to php ≥ 8.5.12 and/or php-legacy ≥ 8.3.36 to prevent remote code execution` |
 | `sysup ack` | Marks every item of the feed as read and names each item it newly marks | `news: marked as read: 2026-10-21 "Update to php ≥ 8.5.12 …"` |
+| `sysup package --repo URL --db NAME --keyring FILE PACKAGE…` | Updates each named package from that repository when its new build is a week old and passes every check (see below) | `package omaview: 0.1.2-1 -> 0.1.3-1 installed` |
 
-There are no options, no settings file and no environment switches. Any other command line
-prints a two-line usage text and ends with exit code 2.
+Only `package` takes options; there is no settings file and there are no environment switches.
+Any other command line prints a two-line usage text and ends with exit code 2.
 
 Exit codes: 0 when the work is done, when there is nothing to do, and when something is held.
 1 for an error: the server list is not in the form above, a file could not be read or written,
 a called program failed, `news` or `ack` could not read the feed, or a bug, which ends with the
-one line `sysup stopped on a bug: …`.
+one line `sysup stopped on a bug: …`. The outcomes of `package` are listed in its section.
 
 ## The rules
 
@@ -134,6 +137,89 @@ Text from another program's error output, from the network and from the feed is 
 it is printed: control characters other than newline and tab are dropped, and so are the
 characters that turn the direction of text around or are invisible.
 
+## Single packages from another repository
+
+`sysup package` updates programs that are installed as one package file from a pacman
+repository that is not in `/etc/pacman.conf`, such as Omaview from Omarchy's repository:
+
+```
+sysup package --repo https://pkgs.omarchy.org/stable/x86_64 --db omarchy --keyring "$HOME/.config/sysup/omarchy.gpg" omaview
+```
+
+`--repo` is the repository's address (`https://` and a host, then any path), `--db` the name of
+its list (the repository serves it as `NAME.db`), `--keyring` a file that holds the maker's public
+key, given as an absolute path, and then come one or more package names; the options may come in
+any order. Omarchy's key file is
+made from Omarchy's Web Key Directory, in a throwaway GnuPG home so that your own keyring stays
+as it is; the export names the key by the fingerprint that Omarchy's own scripts pin:
+
+```
+mkdir -p "$HOME/.config/sysup"
+export GNUPGHOME="$(mktemp -d)"
+gpg --batch --quiet --auto-key-locate clear,nodefault,wkd --locate-external-keys pkgs@omarchy.org
+gpg --batch --export 40DFB630FF42BCFFB047046CF0134EE680CAC571 >"$HOME/.config/sysup/omarchy.gpg"
+```
+
+For each package, in the order given:
+
+1. `pacman -Q` gives the installed version. A package that is not installed is left alone: this
+   command only updates.
+2. The repository's list is fetched once per run (at most 16 MiB) and read with `bsdtar`, up to
+   4 MiB of unpacked text: `bsdtar` is ended beyond that. The entry is the one whose `%NAME%` is
+   the package's name exactly.
+3. The list has no signature, so every field sysup takes from the entry is checked before use:
+   the version (`A-Z a-z 0-9 . _ + : ~ -`, not starting with `-`), the file name (one path part
+   of `A-Z a-z 0-9 . _ + : @ -`, not starting with `-` or `.`, at most 200 bytes), the size
+   (digits, at most 512 MiB), the checksum (64 hex digits) and the build time (digits, seconds
+   since 1970).
+4. `vercmp` compares the listed version with the installed one; only a newer one goes on.
+5. The week: a build is taken from its build day in the machine's time zone plus seven days,
+   the lag of `sysup day`.
+6. The file and its signature (`FILE.sig`) are fetched into `$XDG_CACHE_HOME/sysup/package`
+   (`~/.cache/sysup/package` when that is unset, empty or relative), a folder that only the user
+   can enter (mode 700); a link there, or a folder others may enter, is an error. One
+   `sysup package` run at a time uses the folder: a run that finds it in use fetches and removes
+   nothing there. The fetches follow no redirect, and a certificate the system does not accept is
+   an error. The file must be exactly the size the list names (reading stops one byte past it),
+   the signature at most 16 KiB. The signature is stored as `FILE.signature`: pacman looks for
+   `FILE.sig` beside a file it installs and would check it against its own keyring, which does
+   not hold the maker's key. Any other program that runs as your user can still rewrite a checked
+   file before pacman reads it. sysup cannot stop that, because such a program could as well
+   replace sysup itself or put its own `sudo` first on the PATH.
+7. `sha256sum` of the file must be the list's checksum.
+8. `gpgv --keyring KEYRING --status-fd 1 SIGNATURE FILE` must end with exit code 0 and print a
+   `GOODSIG` and a `VALIDSIG` line and none of `BADSIG`, `ERRSIG`, `EXPSIG`, `EXPKEYSIG` and
+   `REVKEYSIG`.
+9. The file's own `.PKGINFO`, which the signature covers, must name the package and the listed
+   version, and its build time must pass the week as well.
+10. `sudo /usr/bin/pacman -U --noconfirm FILE` installs it; then `pacman -Q` must give the listed
+    version.
+11. The fetched files are removed, whatever the outcome.
+
+Each package ends with one line:
+
+| Line | Exit code |
+|---|---|
+| `package omaview: not installed, nothing to update` | 0 |
+| `package omaview: not in the list omarchy.db` | 0 |
+| `package omaview: 0.1.2-1 is up to date` | 0 |
+| `package omaview: the list holds 0.1.1-1, older than the installed 0.1.2-1; nothing done` | 0 |
+| `package omaview: 0.1.3-1 is younger than a week (built 2026-11-29); it is taken from 2026-12-06` | 0 |
+| `package omaview: the repository did not answer for omarchy.db (HTTP 404); nothing changed` | 0 |
+| `package omaview: 0.1.2-1 -> 0.1.3-1 installed` | 0 |
+| `package omaview: NOT UPDATED: …`, naming what failed | 1 |
+
+`NOT UPDATED` stands for a failed check of the steps 3 and 6 to 9, a list that is larger than
+16 MiB, unpacks to more than 4 MiB, cannot be read or names the package twice, a repository
+whose certificate is not accepted (or whose TLS handshake fails), a file that could not be stored
+(another `sysup package` run using the folder among them), a called program that failed, a
+failed install and a read-back of another version.
+
+A line with exit code 1 has one of two forms: it starts `package NAME: NOT UPDATED: `, or, when a
+fetched file could not be removed, it is the package's line with `; could not remove PATH (why)`
+at its end. With several packages each gets its line, and the run ends with the highest exit
+code.
+
 ## The read mark
 
 `ack` writes the identity of every item of the feed to `$XDG_STATE_HOME/sysup/news_seen`
@@ -149,13 +235,13 @@ says so.
 ## In an update run
 
 `sysup` never runs as root: started as root, it stops with an error. The only programs it runs through
-`sudo` are `sudo -v`, `/usr/bin/install` and `/usr/bin/mv` (the one write of the server list)
-and `/usr/bin/flatpak update` for system-wide programs and runtimes; `sudo` may ask for a
-password on the terminal.
+`sudo` are `sudo -v`, `/usr/bin/install` and `/usr/bin/mv` (the one write of the server list),
+`/usr/bin/flatpak update` for system-wide programs and runtimes, and `/usr/bin/pacman -U` for a
+package file that passed every check; `sudo` may ask for a password on the terminal.
 
 The intended order in an update run: `sysup day` before `sudo pacman -Syu` (pacman waits for
-it), `sysup flatpak` as its own step, and `sysup status` as the last command, so the run ends
-with what is held.
+it), `sysup flatpak` and `sysup package …` as steps of their own, and `sysup status` as the last
+command, so the run ends with what is held.
 
 ## When something is held
 
@@ -173,6 +259,10 @@ with what is held.
   by hand; otherwise the next run tries again.
 - `flatpak: NOT UPDATED ID: …`: Flatpak took no new build, as for a masked or pinned program.
   Nothing to do unless you meant to update it.
+- `package NAME: … is younger than a week …` or `… did not answer …`: nothing to do; a later
+  run takes it.
+- `package NAME: NOT UPDATED: …`: the named check failed and nothing was installed (or the
+  install itself failed). Look at the repository and the named file before you update by hand.
 
 ## Build and test
 
@@ -184,14 +274,19 @@ cargo test
 The decisions are plain functions tested on saved real inputs in `tests/fixtures/`: the server
 list line, Arch's news feed, the metadata and `flatpak info` texts of public Flathub programs,
 and the listings of programs, runtimes and remotes. The one local build in the listings
-(`org.example.LocalBuild` from the remote `local-origin`) is made up. The commands are tested
-from start to end against a made-up machine (`src/flow_tests.rs`), and the reviews' tests live
-beside them (`src/flow_tests/review_a.rs`, `review_b.rs`, `review_c.rs`, `review_r2.rs`). The
+(`org.example.LocalBuild` from the remote `local-origin`) is made up. For `package`: Omaview's
+entry in Omarchy's list, and the status lines `gpgv` printed for the real Omaview package with
+Omarchy's key, for a copy with one changed byte and for a keyring without the key; the lists
+and package texts around them are made up. The commands are tested
+from start to end against a made-up machine (`src/flow_tests.rs`, `src/flow_tests/package.rs`),
+and the reviews' tests live beside them (`src/flow_tests/review_a.rs`, `review_b.rs`,
+`review_c.rs`, `review_r2.rs`, `review_package.rs`). The
 end-of-life texts are real answers of `flatpak remote-info` from Flathub for two ended runtimes,
 a renamed program and a current one. Outside the tests, clippy rejects
 `unwrap`, `expect` and any indexing or slicing that could panic. The code uses no Linux-only
 interface, so the tests also run on macOS.
 
 Crates: `jiff` (dates, the local time zone, RFC 2822 and RFC 3339 times, `Date:` lines),
-`roxmltree` (the feed's XML), `ureq` (the two HTTP requests, with the system's certificate
-store), `rustix` (the check that sysup does not run as root).
+`roxmltree` (the feed's XML), `ureq` (the HTTP requests and the fetches of `package`, with the
+system's certificate store), `rustix` (the check that sysup does not run as root, and the owner
+of the folder for fetched files).

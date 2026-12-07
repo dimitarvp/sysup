@@ -2,11 +2,13 @@
 
 use crate::{Error, printable};
 use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use std::cell::OnceCell;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -16,6 +18,8 @@ const NETWORK_TIME_LIMIT: Duration = Duration::from_secs(20);
 /// The most of one answer sysup reads: Arch's news feed is some 30 kB.
 const ANSWER_LIMIT: usize = 2 * 1024 * 1024;
 const MARK_FILE: &str = "news_seen";
+/// The folder, inside sysup's cache folder, that holds the files `sysup package` fetches.
+const FETCHED_FOLDER: &str = "package";
 
 /// One program call; `as_root` runs it through `sudo`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,14 +79,59 @@ pub trait Host {
     /// Runs a program whose output sysup reads, in the C locale so that its labels are not
     /// translated; its standard output, or the last line of its error output.
     fn output(&self, call: &Call) -> Result<String, String>;
+    /// As `output`, but at most `limit` bytes of standard output are read: a program that writes
+    /// more is ended there. Its error output never reaches the terminal.
+    fn output_up_to(&self, call: &Call, limit: u64) -> Result<String, OutputFailure>;
     /// Runs a program on the owner's terminal (sudo may ask for a password there).
     fn run(&self, call: &Call) -> Result<(), String>;
     /// Runs a program on the owner's terminal with `input` on its standard input.
     fn run_with_input(&self, call: &Call, input: &str) -> Result<(), String>;
+    /// The machine's time zone, in which a time becomes a calendar day.
+    fn time_zone(&self) -> TimeZone;
+    /// Writes the body of an HTTP 200 answer into the file `name` of sysup's folder for fetched
+    /// files, which only the owner can enter and one run at a time uses; reading stops after
+    /// `limit` + 1 bytes.
+    fn fetch(&self, url: &str, name: &str, limit: u64) -> Result<Fetched, FetchFailure>;
+    /// Removes the file `name` this run fetched from sysup's folder for fetched files; a missing
+    /// file is no error.
+    fn remove_fetched(&self, name: &str) -> Result<(), String>;
+}
+
+/// A file in sysup's folder for fetched files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fetched {
+    pub path: String,
+    /// The bytes written: at most the limit + 1, so a size above the limit means a longer body.
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FetchFailure {
+    /// No HTTP 200 answer, or the answer broke off.
+    NoAnswer(String),
+    /// The TLS connection failed: the repository's certificate was not accepted, or the
+    /// handshake failed.
+    CertificateNotAccepted(String),
+    /// The folder or the file could not be made or written.
+    NotStored(String),
+}
+
+/// Why `output_up_to` gives no text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputFailure {
+    /// The program wrote more than the limit and was ended.
+    MoreThanLimit,
+    /// The program did not start or failed, or its output is not UTF-8 text: why, cleaned.
+    ProgramFailed(String),
 }
 
 pub struct RealHost {
     agent: ureq::Agent,
+    /// `$XDG_CACHE_HOME/sysup/package`, or `~/.cache/sysup/package` when that is unset, empty or
+    /// relative.
+    fetched_dir: Result<PathBuf, Error>,
+    /// The lock on that folder, taken at its first use and held until the process ends.
+    fetched_lock: OnceCell<fs::File>,
 }
 
 impl RealHost {
@@ -97,23 +146,14 @@ impl RealHost {
             .build();
         RealHost {
             agent: ureq::Agent::new_with_config(config),
+            fetched_dir: sysup_dir("XDG_CACHE_HOME", ".cache").map(|dir| dir.join(FETCHED_FOLDER)),
+            fetched_lock: OnceCell::new(),
         }
     }
 
     /// `$XDG_STATE_HOME/sysup`, or `~/.local/state/sysup` when that is unset, empty or relative.
     fn state_dir(&self) -> Result<PathBuf, Error> {
-        let absolute = |name: &str| {
-            std::env::var_os(name)
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-        };
-        let base = match absolute("XDG_STATE_HOME") {
-            Some(state) => state,
-            None => absolute("HOME")
-                .ok_or_else(|| Error::new("HOME is not set to an absolute path"))?
-                .join(".local/state"),
-        };
-        Ok(base.join("sysup"))
+        sysup_dir("XDG_STATE_HOME", ".local/state")
     }
 
     fn ensure_state_dir(&self) -> Result<PathBuf, Error> {
@@ -202,6 +242,44 @@ impl Host for RealHost {
             .map_err(|_| format!("{} wrote text that is not UTF-8", call.program))
     }
 
+    fn output_up_to(&self, call: &Call, limit: u64) -> Result<String, OutputFailure> {
+        let failed = |why: String| OutputFailure::ProgramFailed(cleaned(why));
+        let program = call.program;
+        let mut child = command(call)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| failed(format!("{program} did not start ({e})")))?;
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        // The error output is read beside the standard output, so that neither pipe fills up.
+        let (read, last_error) = std::thread::scope(|scope| {
+            let last_error = scope.spawn(|| stderr.map(last_line).unwrap_or_default());
+            let mut out = Vec::new();
+            let read = match stdout {
+                Some(stdout) => stdout.take(limit.saturating_add(1)).read_to_end(&mut out),
+                None => Err(io::Error::other("no pipe")),
+            };
+            if out.len() as u64 > limit {
+                let _ = child.kill();
+            }
+            (read.map(|_| out), last_error.join().unwrap_or_default())
+        });
+        let status = child
+            .wait()
+            .map_err(|e| failed(format!("{program} could not be waited for ({e})")))?;
+        let out = read.map_err(|e| failed(format!("the output of {program} broke off ({e})")))?;
+        if out.len() as u64 > limit {
+            return Err(OutputFailure::MoreThanLimit);
+        }
+        if !status.success() {
+            return Err(failed(format!("{status}: {last_error}")));
+        }
+        String::from_utf8(out)
+            .map_err(|_| failed(format!("{program} wrote text that is not UTF-8")))
+    }
+
     fn run(&self, call: &Call) -> Result<(), String> {
         let status = command(call)
             .status()
@@ -235,11 +313,179 @@ impl Host for RealHost {
             Err(status.to_string())
         }
     }
+
+    fn time_zone(&self) -> TimeZone {
+        TimeZone::system()
+    }
+
+    fn fetch(&self, url: &str, name: &str, limit: u64) -> Result<Fetched, FetchFailure> {
+        let not_stored = |e: Error| FetchFailure::NotStored(e.to_string());
+        let dir = self.fetched_dir.clone().map_err(not_stored)?;
+        make_private_folder(&dir).map_err(not_stored)?;
+        if self.fetched_lock.get().is_none() {
+            let lock = lock_folder(&dir).map_err(not_stored)?;
+            let _ = self.fetched_lock.set(lock);
+        }
+        let path = dir.join(name);
+        let shown = cleaned(path.display());
+        // No redirect is followed: the repository answers 200 itself, and a 3xx is no answer.
+        let request = self.agent.get(url).config().max_redirects(0).build();
+        let mut answer = request.call().map_err(fetch_failure)?;
+        match answer.status().as_u16() {
+            200 => {}
+            status => return Err(FetchFailure::NoAnswer(format!("HTTP {status}"))),
+        }
+        let size = fs::File::create(&path)
+            .map_err(|e| FetchFailure::NotStored(cleaned(e)))
+            .and_then(|mut file| store_limited(answer.body_mut().as_reader(), &mut file, limit))
+            .map_err(|failed| match failed {
+                FetchFailure::NotStored(e) => {
+                    FetchFailure::NotStored(format!("could not write {shown} ({e})"))
+                }
+                no_answer => no_answer,
+            })?;
+        Ok(Fetched { path: shown, size })
+    }
+
+    fn remove_fetched(&self, name: &str) -> Result<(), String> {
+        // A run without the lock stored nothing; the files there are another run's.
+        if self.fetched_lock.get().is_none() {
+            return Ok(());
+        }
+        let path = self
+            .fetched_dir
+            .as_ref()
+            .map_err(Error::to_string)?
+            .join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(cleaned(format!(
+                "could not remove {} ({e})",
+                path.display()
+            ))),
+        }
+    }
+}
+
+/// `$VARIABLE/sysup`, or `~/FALLBACK/sysup` when the variable is unset, empty or relative.
+fn sysup_dir(variable: &str, fallback: &str) -> Result<PathBuf, Error> {
+    let absolute = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let base = match absolute(variable) {
+        Some(base) => base,
+        None => absolute("HOME")
+            .ok_or_else(|| Error::new("HOME is not set to an absolute path"))?
+            .join(fallback),
+    };
+    Ok(base.join("sysup"))
+}
+
+/// Makes the folder with mode 700 when it is missing. A link, or a folder that is not the user's
+/// own or that others may enter, is an error: the files in it go to `sudo pacman`.
+fn make_private_folder(dir: &Path) -> Result<(), Error> {
+    let failed = |e: io::Error| {
+        Error::new(cleaned(format!(
+            "could not make the folder {} ({e})",
+            dir.display()
+        )))
+    };
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(failed)?;
+    let found = fs::symlink_metadata(dir).map_err(failed)?;
+    let own = found.uid() == rustix::process::geteuid().as_raw();
+    if !found.is_dir() || !own || found.mode() & 0o077 != 0 {
+        return Err(Error::new(cleaned(format!(
+            "{} is not a folder of the user's own that only the user can enter (mode 700)",
+            dir.display()
+        ))));
+    }
+    Ok(())
+}
+
+/// What a request that failed means for a fetch: a failed TLS connection is no "did not answer".
+fn fetch_failure(e: ureq::Error) -> FetchFailure {
+    let tls = match &e {
+        // rustls gives a certificate it does not accept and a failed handshake as this kind.
+        ureq::Error::Io(io) => io.kind() == io::ErrorKind::InvalidData,
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => true,
+        _ => false,
+    };
+    if tls {
+        FetchFailure::CertificateNotAccepted(cleaned(e))
+    } else {
+        FetchFailure::NoAnswer(cleaned(e))
+    }
+}
+
+/// Takes the exclusive lock on the folder without waiting for it; the lock lasts while the file it
+/// gives stays open.
+fn lock_folder(dir: &Path) -> Result<fs::File, Error> {
+    let failed = |what: &str, e: &dyn fmt::Display| {
+        Error::new(cleaned(format!(
+            "could not {what} the folder {} ({e})",
+            dir.display()
+        )))
+    };
+    let folder = fs::File::open(dir).map_err(|e| failed("open", &e))?;
+    match folder.try_lock() {
+        Ok(()) => Ok(folder),
+        Err(fs::TryLockError::WouldBlock) => Err(Error::new(cleaned(format!(
+            "another `sysup package` run is using the folder {}",
+            dir.display()
+        )))),
+        Err(fs::TryLockError::Error(e)) => Err(failed("lock", &e)),
+    }
+}
+
+/// Copies an answer's body into a file, but never more than `limit` + 1 bytes; gives the bytes
+/// written.
+fn store_limited(body: impl Read, file: &mut impl Write, limit: u64) -> Result<u64, FetchFailure> {
+    let mut body = body.take(limit.saturating_add(1));
+    let mut chunk = vec![0; 64 * 1024];
+    let mut size: u64 = 0;
+    loop {
+        let n = match body.read(&mut chunk) {
+            Ok(0) => return Ok(size),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(FetchFailure::NoAnswer(cleaned(e))),
+        };
+        file.write_all(chunk.get(..n).unwrap_or_default())
+            .map_err(|e| FetchFailure::NotStored(cleaned(e)))?;
+        size = size.saturating_add(n as u64);
+    }
 }
 
 /// Error text from another program, the network or the system, made safe for the terminal.
 fn cleaned(text: impl fmt::Display) -> String {
     printable(&text.to_string())
+}
+
+/// The last line that is not blank of a program's error output, read to its end; only the last
+/// 64 KiB are kept.
+fn last_line(mut errors: impl Read) -> String {
+    const KEPT: usize = 64 * 1024;
+    let mut tail = Vec::new();
+    let mut chunk = vec![0; 8 * 1024];
+    loop {
+        match errors.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => tail.extend_from_slice(chunk.get(..n).unwrap_or_default()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+        tail.drain(..tail.len().saturating_sub(KEPT));
+    }
+    let text = String::from_utf8_lossy(&tail);
+    let last = text.lines().rev().find(|l| !l.trim().is_empty());
+    last.unwrap_or_default().trim().to_string()
 }
 
 /// Reads an answer's body, but never more than 2 MiB: a longer one is an error that says so.
@@ -297,6 +543,111 @@ mod tests {
         dir
     }
 
+    /// The real host, with its folder for fetched files inside this test's scratch folder.
+    fn host_in(name: &str) -> RealHost {
+        RealHost {
+            fetched_dir: Ok(scratch(name).join("package")),
+            ..RealHost::new()
+        }
+    }
+
+    /// A server on 127.0.0.1 that sends `answer` to every connection and keeps the first line each
+    /// one sent, until `asked` stops it.
+    struct LocalServer {
+        port: u16,
+        thread: std::thread::JoinHandle<Vec<String>>,
+    }
+
+    impl LocalServer {
+        fn start(answer: &'static [u8]) -> LocalServer {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let thread = std::thread::spawn(move || {
+                let mut asked = Vec::new();
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut first = [0; 4096];
+                    let n = stream.read(&mut first).unwrap_or(0);
+                    let text = String::from_utf8_lossy(&first[..n]).to_string();
+                    let line = text.lines().next().unwrap_or_default().to_string();
+                    if line == "STOP" {
+                        return asked;
+                    }
+                    asked.push(line);
+                    let _ = stream.write_all(answer);
+                    // The client reads the answer to its end before the connection closes.
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    let _ = io::copy(&mut stream, &mut io::sink());
+                }
+                asked
+            });
+            LocalServer { port, thread }
+        }
+
+        /// Stops the server; the first line of each connection it had.
+        fn asked(self) -> Vec<String> {
+            let mut stop = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+            stop.write_all(b"STOP\r\n").unwrap();
+            self.thread.join().unwrap()
+        }
+    }
+
+    #[test]
+    fn a_failed_tls_connection_is_told_apart_from_a_missing_answer() {
+        let invalid =
+            |text: &str| ureq::Error::Io(io::Error::new(io::ErrorKind::InvalidData, text));
+        assert_eq!(
+            fetch_failure(invalid("invalid peer certificate: UnknownIssuer")),
+            FetchFailure::CertificateNotAccepted(
+                "io: invalid peer certificate: UnknownIssuer".to_string()
+            )
+        );
+        assert_eq!(
+            fetch_failure(ureq::Error::Tls("Rustls invalid dns name error")),
+            FetchFailure::CertificateNotAccepted("Rustls invalid dns name error".to_string())
+        );
+        for missing in [
+            ureq::Error::HostNotFound,
+            ureq::Error::Timeout(ureq::Timeout::Global),
+            ureq::Error::Io(io::ErrorKind::ConnectionRefused.into()),
+            ureq::Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "tls handshake eof",
+            )),
+        ] {
+            let failure = fetch_failure(missing);
+            assert!(matches!(failure, FetchFailure::NoAnswer(_)), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_does_not_speak_tls_at_an_https_address_fails_the_tls_connection() {
+        let server = LocalServer::start(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+        let url = format!("https://127.0.0.1:{}/omarchy.db", server.port);
+        let fetched = host_in("not_tls").fetch(&url, "omarchy.db", 100);
+        assert!(
+            matches!(&fetched, Err(FetchFailure::CertificateNotAccepted(_))),
+            "{fetched:?}"
+        );
+        assert_eq!(server.asked().len(), 1);
+    }
+
+    #[test]
+    fn a_fetch_follows_no_redirect_and_a_3xx_answer_is_no_answer() {
+        let server = LocalServer::start(
+            b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let url = format!("http://127.0.0.1:{}/omarchy.db", server.port);
+        assert_eq!(
+            host_in("redirect").fetch(&url, "omarchy.db", 100),
+            Err(FetchFailure::NoAnswer("HTTP 302".to_string()))
+        );
+        assert_eq!(server.asked(), ["GET /omarchy.db HTTP/1.1"]);
+    }
+
     #[test]
     fn a_server_list_that_is_a_link_is_rejected_and_a_regular_one_is_read() {
         let dir = scratch("server_list_link");
@@ -333,6 +684,90 @@ mod tests {
     }
 
     #[test]
+    fn a_body_longer_than_the_limit_is_stored_up_to_one_byte_past_it() {
+        let mut file = Vec::new();
+        assert_eq!(store_limited(&b"12345"[..], &mut file, 5), Ok(5));
+        assert_eq!(file, b"12345");
+        let mut file = Vec::new();
+        assert_eq!(store_limited(&b"123456789"[..], &mut file, 5), Ok(6));
+        assert_eq!(file, b"123456");
+    }
+
+    #[test]
+    fn the_folder_for_fetched_files_is_made_private_and_an_open_one_or_a_link_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("fetched_folder");
+        let _ = fs::remove_dir_all(dir.join("fresh"));
+        let fresh = dir.join("fresh/package");
+        assert_eq!(make_private_folder(&fresh), Ok(()));
+        assert_eq!(fs::metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+        let open = dir.join("open");
+        fs::create_dir_all(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            make_private_folder(&open).unwrap_err().to_string(),
+            format!(
+                "{} is not a folder of the user's own that only the user can enter (mode 700)",
+                open.display()
+            )
+        );
+        let link = dir.join("link");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&fresh, &link).unwrap();
+        assert!(make_private_folder(&link).is_err());
+    }
+
+    #[test]
+    fn a_second_holder_of_the_folder_is_turned_away_until_the_first_lets_go() {
+        let dir = scratch("folder_lock");
+        let first = lock_folder(&dir).unwrap();
+        assert_eq!(
+            lock_folder(&dir).unwrap_err().to_string(),
+            format!(
+                "another `sysup package` run is using the folder {}",
+                dir.display()
+            )
+        );
+        drop(first);
+        // A program another test starts at this moment holds a copy of the open folder until it
+        // runs, and the lock lasts until the last copy is closed.
+        let again = (0..100).any(|_| {
+            lock_folder(&dir).is_ok() || {
+                std::thread::sleep(Duration::from_millis(10));
+                false
+            }
+        });
+        assert!(again, "the folder stays locked after its holder let go");
+    }
+
+    #[test]
+    fn a_run_that_finds_the_folder_in_use_stores_nothing_there_and_removes_nothing() {
+        let dir = scratch("folder_in_use").join("package");
+        let _ = fs::remove_dir_all(&dir);
+        make_private_folder(&dir).unwrap();
+        let other_run = lock_folder(&dir).unwrap();
+        fs::write(dir.join("omarchy.db"), "the other run's list").unwrap();
+        let host = RealHost {
+            fetched_dir: Ok(dir.clone()),
+            ..RealHost::new()
+        };
+        // The address is never asked: the lock comes first.
+        assert_eq!(
+            host.fetch("http://127.0.0.1:9/omarchy.db", "omarchy.db", 100),
+            Err(FetchFailure::NotStored(format!(
+                "another `sysup package` run is using the folder {}",
+                dir.display()
+            )))
+        );
+        assert_eq!(host.remove_fetched("omarchy.db"), Ok(()));
+        assert_eq!(
+            fs::read_to_string(dir.join("omarchy.db")).unwrap(),
+            "the other run's list"
+        );
+        drop(other_run);
+    }
+
+    #[test]
     fn the_error_text_of_a_program_is_cleaned_where_it_enters() {
         let script = r"printf 'no \033[2J\342\200\256such\n' >&2; exit 3";
         let failed = RealHost::new().output(&Call::new("/bin/sh", &["-c", script]));
@@ -360,5 +795,37 @@ mod tests {
             .output(&Call::new("/usr/bin/env", &[]))
             .unwrap();
         assert!(env.lines().any(|line| line == "LC_ALL=C"), "{env}");
+    }
+
+    #[test]
+    fn a_program_that_writes_more_than_the_limit_is_ended_there_and_none_of_its_text_kept() {
+        let host = RealHost::new();
+        let sh = |script: &str| Call::new("/bin/sh", &["-c", script]);
+        assert_eq!(
+            host.output_up_to(&sh("printf 12345"), 5),
+            Ok("12345".to_string())
+        );
+        assert_eq!(
+            host.output_up_to(&sh("printf 123456"), 5),
+            Err(OutputFailure::MoreThanLimit)
+        );
+        // Neither program ends by itself in time: both calls return because the program is ended
+        // at the limit.
+        assert_eq!(
+            host.output_up_to(&sh("while :; do echo endless; done"), 1000),
+            Err(OutputFailure::MoreThanLimit)
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(
+            host.output_up_to(&sh("printf 123456; exec sleep 30"), 5),
+            Err(OutputFailure::MoreThanLimit)
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(
+            host.output_up_to(&sh(r"printf 'one\ntwo \033[2J\n' >&2; exit 3"), 5),
+            Err(OutputFailure::ProgramFailed(
+                "exit status: 3: two [2J".to_string()
+            ))
+        );
     }
 }

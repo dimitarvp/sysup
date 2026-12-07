@@ -55,11 +55,23 @@ impl Host for Over<'_> {
             None => self.fake.output(call),
         }
     }
+    fn output_up_to(&self, call: &Call, limit: u64) -> Result<String, OutputFailure> {
+        self.fake.output_up_to(call, limit)
+    }
     fn run(&self, call: &Call) -> Result<(), String> {
         self.fake.run(call)
     }
     fn run_with_input(&self, call: &Call, input: &str) -> Result<(), String> {
         self.fake.run_with_input(call, input)
+    }
+    fn time_zone(&self) -> TimeZone {
+        self.fake.time_zone()
+    }
+    fn fetch(&self, url: &str, name: &str, limit: u64) -> Result<Fetched, FetchFailure> {
+        self.fake.fetch(url, name, limit)
+    }
+    fn remove_fetched(&self, name: &str) -> Result<(), String> {
+        self.fake.remove_fetched(name)
     }
 }
 

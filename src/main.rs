@@ -15,6 +15,7 @@ mod flatpak;
 mod flow_tests;
 mod host;
 mod news;
+mod package;
 mod permissions;
 mod server_list;
 
@@ -72,8 +73,9 @@ fn turns_or_hides(c: char) -> bool {
     )
 }
 
-/// Done, nothing to do and held are all 0: a hold must not fail the update run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Done, nothing to do and held are all 0: a hold must not fail the update run. Ordered so that
+/// the highest of several is the one a command ends with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Exit {
     Done = 0,
     Fault = 1,
@@ -113,6 +115,14 @@ fn guarded(work: impl FnOnce() -> Exit + panic::UnwindSafe) -> Exit {
 }
 
 pub fn run(args: &[String], host: &impl Host) -> Exit {
+    if let [command, rest @ ..] = args
+        && command == "package"
+    {
+        return match package::Request::parse(rest) {
+            Some(request) => package::update(host, &request),
+            None => usage(host),
+        };
+    }
     let [command] = args else {
         return usage(host);
     };
@@ -127,9 +137,11 @@ pub fn run(args: &[String], host: &impl Host) -> Exit {
 }
 
 fn usage(host: &impl Host) -> Exit {
-    host.say("usage: sysup day | flatpak | status | news | ack");
     host.say(
-        "day moves the package snapshot day, flatpak updates the Flatpak programs, status shows what both would do, news shows unread Arch news, ack marks it read",
+        "usage: sysup day | flatpak | status | news | ack | package --repo URL --db NAME --keyring FILE PACKAGE…",
+    );
+    host.say(
+        "day moves the package snapshot day, flatpak updates the Flatpak programs, status shows what both would do, news shows unread Arch news, ack marks it read, package updates packages from a repository pacman does not list",
     );
     Exit::Usage
 }

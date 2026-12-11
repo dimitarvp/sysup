@@ -10,7 +10,7 @@ use jiff::{Timestamp, ToSpan};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-const PACMAN: &str = "/usr/bin/pacman";
+pub(crate) const PACMAN: &str = "/usr/bin/pacman";
 const VERCMP: &str = "/usr/bin/vercmp";
 const BSDTAR: &str = "/usr/bin/bsdtar";
 const SHA256SUM: &str = "/usr/bin/sha256sum";
@@ -309,7 +309,7 @@ fn read_list(host: &impl Host, request: &Request) -> Result<Vec<ListEntry>, Endi
                     OutputFailure::MoreThanLimit => format!(
                         "the list {file} cannot be read: it unpacks to more than 4 MiB; sysup reads no more"
                     ),
-                    OutputFailure::ProgramFailed(why) => {
+                    OutputFailure::ProgramFailed(why) | OutputFailure::NotText(why) => {
                         format!("the list {file} cannot be read (bsdtar: {why})")
                     }
                 })
@@ -327,7 +327,7 @@ fn read_list(host: &impl Host, request: &Request) -> Result<Vec<ListEntry>, Endi
 
 /// The installed version of `name` from `pacman -Q`, which lists every installed package as
 /// `NAME VERSION`; None when it is not installed.
-fn installed_version(host: &impl Host, name: &str) -> Result<Option<String>, String> {
+pub(crate) fn installed_version(host: &impl Host, name: &str) -> Result<Option<String>, String> {
     let all = host
         .output(&Call::new(PACMAN, &["-Q"]))
         .map_err(|why| format!("pacman -Q failed ({why})"))?;
@@ -346,7 +346,11 @@ fn installed_version(host: &impl Host, name: &str) -> Result<Option<String>, Str
 }
 
 /// `vercmp LISTED INSTALLED`: whether the listed build is newer than the installed one.
-fn compare_versions(host: &impl Host, listed: &str, installed: &str) -> Result<Ordering, String> {
+pub(crate) fn compare_versions(
+    host: &impl Host,
+    listed: &str,
+    installed: &str,
+) -> Result<Ordering, String> {
     let answer = host
         .output(&Call::new(VERCMP, &[listed, installed]))
         .map_err(|why| format!("vercmp failed ({why})"))?;
@@ -545,12 +549,12 @@ impl PackageInfo {
 }
 
 /// The calendar day of a build time in the machine's time zone.
-fn built_day(built: Timestamp, zone: &TimeZone) -> Date {
+pub(crate) fn built_day(built: Timestamp, zone: &TimeZone) -> Date {
     zone.to_datetime(built).date()
 }
 
 /// The first calendar day on which a build is taken: its day plus the lag of `sysup day`.
-fn taken_from(built: Timestamp, zone: &TimeZone) -> Date {
+pub(crate) fn taken_from(built: Timestamp, zone: &TimeZone) -> Date {
     built_day(built, zone).saturating_add(LAG_DAYS.days())
 }
 
@@ -568,7 +572,7 @@ fn plain_number(text: &str) -> Option<u64> {
 }
 
 /// A version as pacman writes one: `A-Z a-z 0-9 . _ + : ~ -`, not starting with `-`.
-fn plain_version(text: &str) -> bool {
+pub(crate) fn plain_version(text: &str) -> bool {
     !text.is_empty()
         && !text.starts_with('-')
         && text
@@ -578,7 +582,7 @@ fn plain_version(text: &str) -> bool {
 
 /// One part of a path of at most 200 bytes: `A-Z a-z 0-9 . _ + : @ -`, not starting with `-` or
 /// `.`.
-fn plain_file_name(text: &str) -> bool {
+pub(crate) fn plain_file_name(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= FILE_NAME_LIMIT
         && !text.starts_with(['-', '.'])
@@ -604,7 +608,7 @@ fn https_address(text: &str) -> bool {
 }
 
 /// Foreign text for a line: cleaned for the terminal, cut after 100 characters, in quotes.
-fn shown(text: &str) -> String {
+pub(crate) fn shown(text: &str) -> String {
     let cleaned = printable(text);
     let mut cut: String = cleaned.chars().take(100).collect();
     if cut.len() < cleaned.len() {

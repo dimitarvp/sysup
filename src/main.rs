@@ -9,6 +9,7 @@
     )
 )]
 
+mod aur;
 mod day;
 mod flatpak;
 #[cfg(test)]
@@ -17,6 +18,7 @@ mod host;
 mod news;
 mod package;
 mod permissions;
+mod recipe;
 mod server_list;
 
 use day::{DayDecision, Hold};
@@ -59,7 +61,7 @@ pub fn printable(text: &str) -> String {
 }
 
 /// Characters that change the direction of the text after them, or take no room on the screen.
-fn turns_or_hides(c: char) -> bool {
+pub(crate) fn turns_or_hides(c: char) -> bool {
     matches!(
         c,
         '\u{61c}'
@@ -123,6 +125,14 @@ pub fn run(args: &[String], host: &impl Host) -> Exit {
             None => usage(host),
         };
     }
+    if let [command, rest @ ..] = args
+        && command == "aur"
+    {
+        return match aur::Request::parse(rest) {
+            Some(request) => aur::run(host, &request),
+            None => usage(host),
+        };
+    }
     let [command] = args else {
         return usage(host);
     };
@@ -138,10 +148,10 @@ pub fn run(args: &[String], host: &impl Host) -> Exit {
 
 fn usage(host: &impl Host) -> Exit {
     host.say(
-        "usage: sysup day | flatpak | status | news | ack | package --repo URL --db NAME --keyring FILE PACKAGE…",
+        "usage: sysup day | flatpak | status | news | ack | package --repo URL --db NAME --keyring FILE PACKAGE… | aur PACKAGE… | aur diff PACKAGE | aur accept PACKAGE COMMIT",
     );
     host.say(
-        "day moves the package snapshot day, flatpak updates the Flatpak programs, status shows what both would do, news shows unread Arch news, ack marks it read, package updates packages from a repository pacman does not list",
+        "day moves the package snapshot day, flatpak updates the Flatpak programs, status shows what both would do, news shows unread Arch news, ack marks it read, package updates packages from a repository pacman does not list, aur updates packages built from an AUR recipe that changed only its version and checksums, aur diff shows a held recipe's change, aur accept confirms a recipe",
     );
     Exit::Usage
 }
@@ -185,7 +195,11 @@ fn status(host: &impl Host) -> Exit {
         }
         Err(e) => return fault(host, "packages", &e),
     }
-    flatpak(host, Mode::Look)
+    let exit = flatpak(host, Mode::Look);
+    for line in aur::status_lines(host) {
+        host.say(&line);
+    }
+    exit
 }
 
 /// Reads the server list and the mark, then asks the feed and the archive as far as the rule needs.
@@ -340,7 +354,7 @@ fn item_list(items: &[NewsItem]) -> String {
     each.join(", ")
 }
 
-fn count(n: usize, noun: &str) -> String {
+pub(crate) fn count(n: usize, noun: &str) -> String {
     match n {
         1 => format!("1 {noun}"),
         n => format!("{n} {noun}s"),

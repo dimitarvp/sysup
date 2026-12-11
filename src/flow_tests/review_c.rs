@@ -24,6 +24,9 @@ impl Host for Over<'_> {
     fn today(&self) -> Date {
         self.fake.today()
     }
+    fn now(&self) -> Timestamp {
+        self.fake.now()
+    }
     fn say(&self, text: &str) {
         self.fake.say(text)
     }
@@ -72,6 +75,33 @@ impl Host for Over<'_> {
     }
     fn remove_fetched(&self, name: &str) -> Result<(), String> {
         self.fake.remove_fetched(name)
+    }
+    fn recipe_clone(&self, name: &str) -> Result<String, Error> {
+        self.fake.recipe_clone(name)
+    }
+    fn read_recipe_record(
+        &self,
+        name: &str,
+        record: RecipeRecord,
+    ) -> Result<Option<String>, Error> {
+        self.fake.read_recipe_record(name, record)
+    }
+    fn write_recipe_record(
+        &self,
+        name: &str,
+        record: RecipeRecord,
+        text: Option<&str>,
+    ) -> Result<(), Error> {
+        self.fake.write_recipe_record(name, record, text)
+    }
+    fn recorded_recipes(&self) -> Result<Vec<String>, Error> {
+        self.fake.recorded_recipes()
+    }
+    fn fresh_build_folder(&self, name: &str, files: &Recipe) -> Result<String, Error> {
+        self.fake.fresh_build_folder(name, files)
+    }
+    fn remove_build_folder(&self, name: &str) -> Result<(), String> {
+        self.fake.remove_build_folder(name)
     }
 }
 

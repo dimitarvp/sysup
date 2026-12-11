@@ -1,13 +1,15 @@
 //! Everything that touches the machine: the clock, files, program calls, the network, the terminal.
 
+use crate::recipe::Recipe;
 use crate::{Error, printable};
+use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use std::cell::OnceCell;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -20,6 +22,36 @@ const ANSWER_LIMIT: usize = 2 * 1024 * 1024;
 const MARK_FILE: &str = "news_seen";
 /// The folder, inside sysup's cache folder, that holds the files `sysup package` fetches.
 const FETCHED_FOLDER: &str = "package";
+/// The folder, inside sysup's state folder and inside its cache folder, that holds a folder per
+/// AUR recipe: its clone and records in the state folder, its build folder in the cache folder.
+const RECIPES_FOLDER: &str = "aur";
+/// The clone of a recipe's repository, inside the recipe's folder.
+const CLONE_FOLDER: &str = "recipe.git";
+
+/// What sysup records for an AUR recipe beside its clone, one file each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RecipeRecord {
+    /// The commit of the recipe last confirmed: by its own install, or by `sysup aur accept`.
+    ConfirmedCommit,
+    /// The line of the last run when the recipe was held or waited, for `sysup status`.
+    HeldOrWaitingLine,
+    /// The newest commit that `sysup aur diff` showed last: the one commit `accept` takes.
+    ShownCommit,
+    /// The AUR's version and the newest PKGBUILD's when they differed, and the day sysup first
+    /// saw that pair.
+    VersionDifference,
+}
+
+impl RecipeRecord {
+    fn file_name(self) -> &'static str {
+        match self {
+            RecipeRecord::ConfirmedCommit => "confirmed_commit",
+            RecipeRecord::HeldOrWaitingLine => "held_or_waiting_line",
+            RecipeRecord::ShownCommit => "shown_commit",
+            RecipeRecord::VersionDifference => "version_difference",
+        }
+    }
+}
 
 /// One program call; `as_root` runs it through `sudo`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +95,8 @@ impl fmt::Display for Call {
 pub trait Host {
     /// Today's date in the machine's time zone.
     fn today(&self) -> Date;
+    /// The time now.
+    fn now(&self) -> Timestamp;
     /// One line (or several) for the owner.
     fn say(&self, text: &str);
     /// A file's text; an error when it is not a regular file (the server list, and the second
@@ -95,6 +129,26 @@ pub trait Host {
     /// Removes the file `name` this run fetched from sysup's folder for fetched files; a missing
     /// file is no error.
     fn remove_fetched(&self, name: &str) -> Result<(), String>;
+    /// The folder for the clone of the AUR recipe `name`, inside the recipe's folder in sysup's
+    /// state folder, which is made (mode 700) when missing; git makes the clone itself.
+    fn recipe_clone(&self, name: &str) -> Result<String, Error>;
+    /// What is recorded for the recipe `name`; None when nothing is.
+    fn read_recipe_record(&self, name: &str, record: RecipeRecord)
+    -> Result<Option<String>, Error>;
+    /// Replaces the record: a temporary file, flushed to disk, then a rename. None removes it.
+    fn write_recipe_record(
+        &self,
+        name: &str,
+        record: RecipeRecord,
+        text: Option<&str>,
+    ) -> Result<(), Error>;
+    /// The names of the recipes that have a folder in sysup's state folder.
+    fn recorded_recipes(&self) -> Result<Vec<String>, Error>;
+    /// Writes the files into a fresh build folder for the recipe `name` (one left by an earlier
+    /// run is removed first) and gives the folder's path.
+    fn fresh_build_folder(&self, name: &str, files: &Recipe) -> Result<String, Error>;
+    /// Removes the build folder of the recipe `name`; a missing one is no error.
+    fn remove_build_folder(&self, name: &str) -> Result<(), String>;
 }
 
 /// A file in sysup's folder for fetched files.
@@ -121,8 +175,10 @@ pub enum FetchFailure {
 pub enum OutputFailure {
     /// The program wrote more than the limit and was ended.
     MoreThanLimit,
-    /// The program did not start or failed, or its output is not UTF-8 text: why, cleaned.
+    /// The program did not start or failed: why, cleaned.
     ProgramFailed(String),
+    /// The program ended 0, but its output is not UTF-8 text: which program wrote it.
+    NotText(String),
 }
 
 pub struct RealHost {
@@ -132,6 +188,10 @@ pub struct RealHost {
     fetched_dir: Result<PathBuf, Error>,
     /// The lock on that folder, taken at its first use and held until the process ends.
     fetched_lock: OnceCell<fs::File>,
+    /// `$XDG_STATE_HOME/sysup/aur`, or `~/.local/state/sysup/aur`: a folder per AUR recipe.
+    recipes_dir: Result<PathBuf, Error>,
+    /// `$XDG_CACHE_HOME/sysup/aur`, or `~/.cache/sysup/aur`: the recipes' build folders.
+    builds_dir: Result<PathBuf, Error>,
 }
 
 impl RealHost {
@@ -144,11 +204,33 @@ impl RealHost {
             .http_status_as_error(false)
             .tls_config(tls)
             .build();
+        let cache = sysup_dir("XDG_CACHE_HOME", ".cache");
         RealHost {
             agent: ureq::Agent::new_with_config(config),
-            fetched_dir: sysup_dir("XDG_CACHE_HOME", ".cache").map(|dir| dir.join(FETCHED_FOLDER)),
+            fetched_dir: cache.clone().map(|dir| dir.join(FETCHED_FOLDER)),
             fetched_lock: OnceCell::new(),
+            recipes_dir: sysup_dir("XDG_STATE_HOME", ".local/state")
+                .map(|dir| dir.join(RECIPES_FOLDER)),
+            builds_dir: cache.map(|dir| dir.join(RECIPES_FOLDER)),
         }
+    }
+
+    /// The real host with sysup's state and cache folders inside `folder`, for a test.
+    #[cfg(test)]
+    pub fn in_folder(folder: &Path) -> RealHost {
+        RealHost {
+            fetched_dir: Ok(folder.join("cache").join(FETCHED_FOLDER)),
+            recipes_dir: Ok(folder.join("state").join(RECIPES_FOLDER)),
+            builds_dir: Ok(folder.join("cache").join(RECIPES_FOLDER)),
+            ..RealHost::new()
+        }
+    }
+
+    /// The folder of the recipe `name` in the state folder, made private when missing.
+    fn recipe_folder(&self, name: &str) -> Result<PathBuf, Error> {
+        let folder = self.recipes_dir.clone()?.join(one_path_part(name)?);
+        make_private_folder(&folder)?;
+        Ok(folder)
     }
 
     /// `$XDG_STATE_HOME/sysup`, or `~/.local/state/sysup` when that is unset, empty or relative.
@@ -175,6 +257,10 @@ impl RealHost {
 impl Host for RealHost {
     fn today(&self) -> Date {
         jiff::ZonedDateTime::now().date()
+    }
+
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
     }
 
     fn say(&self, text: &str) {
@@ -276,8 +362,9 @@ impl Host for RealHost {
         if !status.success() {
             return Err(failed(format!("{status}: {last_error}")));
         }
-        String::from_utf8(out)
-            .map_err(|_| failed(format!("{program} wrote text that is not UTF-8")))
+        String::from_utf8(out).map_err(|_| {
+            OutputFailure::NotText(cleaned(format!("{program} wrote text that is not UTF-8")))
+        })
     }
 
     fn run(&self, call: &Call) -> Result<(), String> {
@@ -366,6 +453,153 @@ impl Host for RealHost {
             ))),
         }
     }
+
+    fn recipe_clone(&self, name: &str) -> Result<String, Error> {
+        path_text(&self.recipe_folder(name)?.join(CLONE_FOLDER))
+    }
+
+    fn read_recipe_record(
+        &self,
+        name: &str,
+        record: RecipeRecord,
+    ) -> Result<Option<String>, Error> {
+        let path = self
+            .recipes_dir
+            .clone()?
+            .join(one_path_part(name)?)
+            .join(record.file_name());
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::new(cleaned(format!(
+                "could not read {} ({e})",
+                path.display()
+            )))),
+        }
+    }
+
+    fn write_recipe_record(
+        &self,
+        name: &str,
+        record: RecipeRecord,
+        text: Option<&str>,
+    ) -> Result<(), Error> {
+        let Some(text) = text else {
+            let path = self
+                .recipes_dir
+                .clone()?
+                .join(one_path_part(name)?)
+                .join(record.file_name());
+            return match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(Error::new(cleaned(format!(
+                    "could not remove {} ({e})",
+                    path.display()
+                )))),
+            };
+        };
+        let folder = self.recipe_folder(name)?;
+        let path = folder.join(record.file_name());
+        let temp = folder.join(format!("{}.new", record.file_name()));
+        fs::File::create(&temp)
+            .and_then(|mut file| {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| fs::rename(&temp, &path))
+            .map_err(|e| Error::new(cleaned(format!("could not write {} ({e})", path.display()))))
+    }
+
+    fn recorded_recipes(&self) -> Result<Vec<String>, Error> {
+        let dir = self.recipes_dir.clone()?;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(Error::new(cleaned(format!(
+                    "could not read the folder {} ({e})",
+                    dir.display()
+                ))));
+            }
+        };
+        let mut names: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    fn fresh_build_folder(&self, name: &str, files: &Recipe) -> Result<String, Error> {
+        let builds = self.builds_dir.clone()?;
+        make_private_folder(&builds)?;
+        let folder = builds.join(one_path_part(name)?);
+        let failed = |what: &str, path: &Path, e: io::Error| {
+            Error::new(cleaned(format!(
+                "could not {what} {} ({e})",
+                path.display()
+            )))
+        };
+        match fs::remove_dir_all(&folder) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(failed("remove the earlier build folder", &folder, e)),
+        }
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&folder)
+            .map_err(|e| failed("make the build folder", &folder, e))?;
+        for (file_name, file) in files {
+            let path = folder.join(one_path_part(file_name)?);
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(if file.executable { 0o755 } else { 0o644 })
+                .open(&path)
+                .and_then(|mut out| out.write_all(file.text.as_bytes()))
+                .map_err(|e| failed("write", &path, e))?;
+        }
+        path_text(&folder)
+    }
+
+    fn remove_build_folder(&self, name: &str) -> Result<(), String> {
+        let folder = self
+            .builds_dir
+            .clone()
+            .and_then(|dir| Ok(dir.join(one_path_part(name)?)))
+            .map_err(|e| e.to_string())?;
+        match fs::remove_dir_all(&folder) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(cleaned(format!(
+                "could not remove the build folder {} ({e})",
+                folder.display()
+            ))),
+        }
+    }
+}
+
+/// A name that is one part of a path: not empty, not `.` or `..`, without `/`.
+fn one_path_part(name: &str) -> Result<&str, Error> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(Error::new(format!(
+            "{} is not one plain name",
+            crate::package::shown(name)
+        )));
+    }
+    Ok(name)
+}
+
+/// A path as the text a program's argument takes; one that is not UTF-8 is an error.
+fn path_text(path: &Path) -> Result<String, Error> {
+    path.to_str().map(str::to_string).ok_or_else(|| {
+        Error::new(cleaned(format!(
+            "the path {} is not UTF-8 text",
+            path.display()
+        )))
+    })
 }
 
 /// `$VARIABLE/sysup`, or `~/FALLBACK/sysup` when the variable is unset, empty or relative.
@@ -786,6 +1020,17 @@ mod tests {
         assert!(
             host.run_with_input(&wants("other"), "two\nlines\n")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn output_that_is_not_utf8_text_is_told_apart_from_a_failed_program() {
+        let not_text = Call::new("/usr/bin/printf", &["\\377\\376"]);
+        assert_eq!(
+            RealHost::new().output_up_to(&not_text, 1024),
+            Err(OutputFailure::NotText(
+                "/usr/bin/printf wrote text that is not UTF-8".to_string()
+            ))
         );
     }
 

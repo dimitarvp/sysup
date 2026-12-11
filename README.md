@@ -4,7 +4,9 @@
 hand, and updates its Flatpak programs while holding back any program whose new build's
 permissions are not exactly those of the installed one. It also updates single packages from a
 pacman repository that is not on the system's list, each checked against that repository's
-list and its maker's signature.
+list and its maker's signature, and programs built here from a recipe of the AUR, Arch's user
+repository, by itself only when the newest recipe changed nothing but its version and its
+checksums and has been on the AUR for seven times 24 hours.
 
 It is for a machine whose pacman server list (`/etc/pacman.d/mirrorlist`) names exactly one
 server: the [Arch Linux Archive](https://archive.archlinux.org/)'s snapshot of one day, such as
@@ -22,10 +24,13 @@ moves the day in that line; pacman does the rest.
 |---|---|---|
 | `sysup day` | Moves the snapshot day to today minus seven, unless something holds it | `packages: the snapshot day moves 2026/11/27 -> 2026/11/28` |
 | `sysup flatpak` | Updates every installed Flatpak program whose new build passes every check, then the runtimes | `flatpak: org.mozilla.firefox updated (d057114ba98d -> 1a2b3c4d5e6f), same permissions` |
-| `sysup status` | Says what `day` and `flatpak` would do; changes nothing and calls no `sudo` | `packages: the snapshot day would move 2026/11/27 -> 2026/11/28` |
+| `sysup status` | Says what `day` and `flatpak` would do and repeats the held and waiting lines of the last `aur` run; changes nothing and calls no `sudo` | `packages: the snapshot day would move 2026/11/27 -> 2026/11/28` |
 | `sysup news` | Prints the unread items of Arch's news feed, oldest first | `== 2026-10-21  Update to php ≥ 8.5.12 and/or php-legacy ≥ 8.3.36 to prevent remote code execution` |
 | `sysup ack` | Marks every item of the feed as read and names each item it newly marks | `news: marked as read: 2026-10-21 "Update to php ≥ 8.5.12 …"` |
 | `sysup package --repo URL --db NAME --keyring FILE PACKAGE…` | Updates each named package from that repository when its new build is a week old and passes every check (see below) | `package omaview: 0.1.2-1 -> 0.1.3-1 installed` |
+| `sysup aur PACKAGE…` | Builds and installs each named package from its AUR recipe when the newest recipe differs from the confirmed one only in its version and checksums and has been on the AUR for seven times 24 hours (see below) | `enpass-bin: 6.12.6.2258-1 -> 6.12.7.2300-1` |
+| `sysup aur diff PACKAGE` | Shows what changed between the confirmed recipe and the newest one, and notes that newest commit as the one `accept` takes; changes nothing else | `--- PKGBUILD: confirmed line 9, newest line 9` |
+| `sysup aur accept PACKAGE COMMIT` | Confirms that commit of the recipe when it is the one `diff` showed last; builds nothing | `enpass-bin: 3e1f4f2… is the confirmed recipe now; nothing is built now: …` |
 
 Only `package` takes options; there is no settings file and there are no environment switches.
 Any other command line prints a two-line usage text and ends with exit code 2.
@@ -33,7 +38,8 @@ Any other command line prints a two-line usage text and ends with exit code 2.
 Exit codes: 0 when the work is done, when there is nothing to do, and when something is held.
 1 for an error: the server list is not in the form above, a file could not be read or written,
 a called program failed, `news` or `ack` could not read the feed, or a bug, which ends with the
-one line `sysup stopped on a bug: …`. The outcomes of `package` are listed in its section.
+one line `sysup stopped on a bug: …`. The outcomes of `package` and `aur` are listed in their
+sections.
 
 ## The rules
 
@@ -220,6 +226,148 @@ fetched file could not be removed, it is the package's line with `; could not re
 at its end. With several packages each gets its line, and the run ends with the highest exit
 code.
 
+## Programs built from an AUR recipe
+
+`sysup aur` updates programs that are built on this machine from a recipe of the
+[AUR](https://aur.archlinux.org/), Arch's user repository:
+
+```
+sysup aur enpass-bin heroic-games-launcher-bin yay-bin
+```
+
+A recipe is a small git repository: a `PKGBUILD` (the bash script `makepkg` runs), a `.SRCINFO`
+summary and sometimes more files. Whoever holds the maintainer's account can change it, and
+`makepkg` runs whatever it holds as your user. So `aur` builds a newer recipe by itself only
+when it differs from a recipe you have confirmed in nothing but its version and its checksums;
+everything else waits for your look.
+
+For each package, in the order given:
+
+1. `pacman -Q` gives the installed version. A package that is not installed is left alone.
+2. `git` fetches the branch of the recipe's repository, `https://aur.archlinux.org/NAME.git`,
+   into a clone in `$XDG_STATE_HOME/sysup/aur/NAME/recipe.git` (`~/.local/state/sysup/aur/…`
+   when that is unset, empty or relative). Its newest commit is the candidate. git asks nothing
+   on the terminal (`GIT_TERMINAL_PROMPT=0`) and gives up when the transfer stays below 1000
+   bytes a second for 30 seconds, so that a server that stalls cannot stop the update run. A
+   server that takes the connection but never finishes the TLS handshake is given up by git's
+   HTTP library after its own 300 seconds.
+3. The AUR's query (`https://aur.archlinux.org/rpc/v5/info`) gives the package's `Version` and
+   `LastModified`, the AUR's own time of the recipe's last change. It is asked after the fetch,
+   so that this time covers every commit fetched, and also after a fetch that failed, to tell a
+   package the AUR no longer has from a server that did not answer. A commit's own dates are
+   written by its author and are not used.
+4. The candidate's version, `pkgver-pkgrel` (with `epoch:` in front when it has one) as the rule
+   below reads it from its `PKGBUILD`, must be the query's `Version`, which the AUR reads from the
+   recipe's `.SRCINFO`. The first time they differ the recipe may have moved while sysup read
+   it; when the same two versions differ on a later run, the line says since which day they
+   have differed. Nothing is built until they match.
+5. `vercmp` compares that version with the installed one; only a newer one goes on.
+6. Seven days, counted as seven times 24 hours: the candidate is taken once `LastModified` plus
+   604,800 seconds lies in the past. Until then the line names the day and time, in the machine's
+   time zone, from which it is taken.
+7. The confirmed commit is the recipe's commit that `aur` last installed, or that you named with
+   `sysup aur accept`; it is kept in `…/sysup/aur/NAME/confirmed_commit`. Without one the package
+   is held.
+8. When the candidate is not the confirmed commit, the rule below compares the two; a difference
+   beyond version and checksums holds the package.
+9. The candidate's files, all but `.SRCINFO`, are written exactly as the commit holds them into a
+   fresh folder, `$XDG_CACHE_HOME/sysup/aur/NAME` (`~/.cache/sysup/aur/NAME`). `makepkg` builds
+   there as your user and installs no dependency; `makepkg --packagelist` names the built file.
+   Both calls set `PKGDEST`, `SRCDEST`, `BUILDDIR`, `LOGDEST` and `SRCPKGDEST` to that folder,
+   whatever your environment or your makepkg configuration says, so that makepkg writes nowhere
+   else and the removal in step 11 takes everything it wrote.
+10. `sudo /usr/bin/pacman -U --noconfirm FILE` installs it; then `pacman -Q` must give the
+    candidate's version, and the candidate becomes the confirmed commit.
+11. The build folder is removed, whatever the outcome.
+
+**The rule: only version and checksums.** Between the confirmed commit and the candidate:
+
+- No file is added or removed, and every file keeps whether it is executable. Every file but
+  `PKGBUILD` and `.SRCINFO` is the same, byte for byte. `.SRCINFO` is not compared and not used:
+  nothing sysup runs reads it.
+- In both `PKGBUILD`s the value of the one top-level `pkgver=` line, of the one `pkgrel=` line
+  and of an optional `epoch=` line is replaced by a mark, and every hexadecimal value of a
+  top-level checksum array (`md5sums`, `sha1sums`, `sha224sums`, `sha256sums`, `sha384sums`,
+  `sha512sums`, `b2sums`, `cksums`, each also with an architecture such as `_x86_64`) by a mark
+  of its own length. Then the two texts are the same, byte for byte.
+- A line is top-level when it starts in the first column. A version line holds its value and
+  nothing else, in matching quotes or none: for `pkgver` letters, digits and `. _ + ~`, for
+  `pkgrel` digits with an optional `.` and digits, for `epoch` digits. A checksum array holds
+  only hexadecimal values and `SKIP`, each in matching quotes or none, over one line or several.
+- A `PKGBUILD` that does not read this way (no or two `pkgver=` lines, a value with other
+  characters, an array that does not close, a comment inside a checksum array) counts as changed
+  beyond version and checksums.
+- So does a `PKGBUILD` that holds `<<` anywhere, also once bash has joined a line that ends in a
+  backslash to the next: a here-document, which sysup does not judge. bash ends a here-document
+  at the first line that equals its end word, so a changed value could end one early and turn
+  the lines after it from text into commands. This holds for the confirmed `PKGBUILD` and the
+  candidate alike; a candidate with a here-document is never built by `aur`.
+
+So a release that changes only `pkgver` and the checksums, or only `pkgrel`, is built. A changed
+command, source address, dependency, comment, quote, space or line end, a `SKIP` in place of a
+checksum, one checksum more or less, a checksum of another length, and any new, removed or
+changed file hold the package. A recipe that writes its version into its source address by hand,
+instead of `${pkgver}`, holds on every release.
+
+Each package ends with one line, a hold with two more:
+
+| Line | Exit code |
+|---|---|
+| `enpass-bin: not installed, nothing to update` | 0 |
+| `enpass-bin: 6.12.6.2258-1 is up to date` | 0 |
+| `enpass-bin: 6.12.7.2300-1 waits: the recipe changed at 2026-12-08 14:03:27, less than seven days ago; it is taken from 2026-12-15 14:03:27` | 0 |
+| `enpass-bin: HELD: the recipe changed beyond version and checksums: PKGBUILD (lines 9 to 10)`, then `enpass-bin: read it: sysup aur diff enpass-bin` and `enpass-bin: after a look, take it: sysup aur accept enpass-bin COMMIT` | 0 |
+| `enpass-bin: HELD: no recipe of it is confirmed yet`, then the same two lines | 0 |
+| `enpass-bin: HELD: the newest PKGBUILD does not read by the rule (…); sysup aur cannot build it, update it by hand after a look` | 0 |
+| `enpass-bin: HELD: sysup cannot read this recipe (…): update it by hand` | 0 |
+| `enpass-bin: the AUR did not answer (…); nothing changed` | 0 |
+| `enpass-bin: the AUR has no package enpass-bin any more; nothing changed` | 0 |
+| `enpass-bin: the recipe moved while sysup read it (…); nothing done, the next run reads it again` | 0 |
+| `enpass-bin: the version the AUR names, 6.12.7.2300-1, still differs since 2026-12-09 from the newest PKGBUILD's, 6.12.7.2300-2; nothing is built until they match` | 0 |
+| `enpass-bin: the recipe holds 6.12.5.2200-1, older than the installed 6.12.6.2258-1; nothing done` | 0 |
+| `enpass-bin: 6.12.6.2258-1 -> 6.12.7.2300-1` | 0 |
+| `enpass-bin: NOT UPDATED: …`, naming what failed | 1 |
+
+The line numbers in a `HELD` line are those of the candidate's `PKGBUILD`, at most five runs of
+lines and then `and N more`. `NOT UPDATED` stands for a failed `makepkg` (a source that could
+not be downloaded or whose checksum is wrong among them), a failed install, a read-back of
+another version, an AUR answer that cannot be read, and a failed call of git other than the
+fetch; nothing is installed (or the install failed) and the confirmed commit stays. A build
+folder that could not be removed adds `; could not remove …` to the line and ends with exit code
+1. With several packages each gets its lines, and the run ends with the highest exit code; the
+line of every package that ended with exit code 1 is said once more after the last package, so
+that a later package's `makepkg` output cannot push it out of the run's last lines.
+`HELD: sysup cannot read this recipe` stands for a file or a file name of the recipe that is not
+UTF-8 text, and for a version longer than the 131071 bytes one program argument holds (`vercmp`
+gets it as one); it ends 0 like any hold, so that such a recipe does not fail every run.
+`sysup status` repeats the last run's `HELD`, `waits` and version lines of every recipe that has
+a confirmed commit; it asks no server for them.
+
+**The way out of a hold.** `sysup aur diff NAME` fetches nothing and changes nothing but one
+note. It prints the confirmed commit, the candidate as last fetched, the list of files, and for
+each changed file its differing lines, `-` for the confirmed recipe and `+` for the candidate,
+with every character a terminal would hide written as `<U+XXXX>`. Without a confirmed commit it
+prints every file whole. Its last line is the `accept` command for the candidate, and it notes
+that candidate in `…/sysup/aur/NAME/shown_commit`. `sysup aur accept NAME COMMIT` stores COMMIT
+(40 hexadecimal digits) as the confirmed commit only when it is the commit `diff` showed last and
+a commit of the recipe's branch as last fetched; any other commit, such as a newer one a later
+run fetched and offers in its `HELD` lines, is refused with the line that says to run
+`sysup aur diff NAME` again. So it is always `diff` first, then `accept`. `accept` builds
+nothing: the next `sysup aur NAME` builds it, under the same seven days, and compares any later
+release with it. This is also how a program gets its first confirmed commit: read the whole
+recipe with `diff`, then `accept`.
+
+**What the rule cannot protect against.** It holds what a recipe's text could newly run; it
+cannot judge what a new version downloads. A new version and new checksums point the unchanged
+source address at another release of the program, and the maintainer writes the checksums too:
+a bad release of the program, or a maintainer account in the wrong hands that names one, is
+built once it is seven days old. The seven days give the AUR's users time to notice. What the
+confirmed recipe already does, it goes on doing, with every new plain value: one that puts
+`pkgver` into a path outside its build folders gets `..` as readily as `1.2`. `makepkg` reads
+your own configuration and environment for everything but the five folders of step 9. And as
+for `package`, a program that runs as your user can change
+the clone or the build folder before `makepkg` or `pacman` reads them.
+
 ## The read mark
 
 `ack` writes the identity of every item of the feed to `$XDG_STATE_HOME/sysup/news_seen`
@@ -237,11 +385,13 @@ says so.
 `sysup` never runs as root: started as root, it stops with an error. The only programs it runs through
 `sudo` are `sudo -v`, `/usr/bin/install` and `/usr/bin/mv` (the one write of the server list),
 `/usr/bin/flatpak update` for system-wide programs and runtimes, and `/usr/bin/pacman -U` for a
-package file that passed every check; `sudo` may ask for a password on the terminal.
+package file that passed every check of `package` or that `aur` built; `sudo` may ask for a
+password on the terminal. `makepkg` always runs as you.
 
 The intended order in an update run: `sysup day` before `sudo pacman -Syu` (pacman waits for
-it), `sysup flatpak` and `sysup package …` as steps of their own, and `sysup status` as the last
-command, so the run ends with what is held.
+it), `sysup flatpak` and `sysup package …` as steps of their own, `sysup aur …` after
+`sudo pacman -Syu` so that a program is built against the upgraded system, and `sysup status` as
+the last command, so the run ends with what is held.
 
 ## When something is held
 
@@ -263,6 +413,24 @@ command, so the run ends with what is held.
   run takes it.
 - `package NAME: NOT UPDATED: …`: the named check failed and nothing was installed (or the
   install itself failed). Look at the repository and the named file before you update by hand.
+- `NAME: … waits: …`, `NAME: the AUR did not answer …` or `… moved while sysup read it …`:
+  nothing to do; a later run takes it.
+- `NAME: the version the AUR names, …, still differs since DAY …`: the maintainer pushed a
+  `PKGBUILD` whose version the recipe's `.SRCINFO` does not name. Nothing to do until a later
+  push fixes it; read the recipe before you update by hand.
+- `NAME: the AUR has no package NAME any more`: the recipe was deleted or renamed on the AUR.
+  Take the name out of the update run and look for the program elsewhere.
+- `NAME: HELD: the recipe changed beyond version and checksums: …` or `… no recipe of it is
+  confirmed yet`: run `sysup aur diff NAME` and read what changed. If it is fine, run the
+  `sysup aur accept NAME COMMIT` line `diff` ends with; the next run builds it. An `accept` line
+  taken from a `HELD` line without that `diff` is refused.
+- `NAME: HELD: … sysup aur cannot build it, update it by hand after a look`: the recipe is in a
+  form `aur` does not read, a here-document among them. Read it and build it by hand.
+- `NAME: HELD: sysup cannot read this recipe (…): update it by hand`: a file or a file name of
+  the recipe is not UTF-8 text, or its version is too long to hand to `vercmp`. Read it with
+  `git` in the clone and build it by hand.
+- `NAME: NOT UPDATED: …`: the named step failed; nothing was installed (or the install itself
+  failed) and the confirmed commit is as it was.
 
 ## Build and test
 
@@ -277,10 +445,18 @@ and the listings of programs, runtimes and remotes. The one local build in the l
 (`org.example.LocalBuild` from the remote `local-origin`) is made up. For `package`: Omaview's
 entry in Omarchy's list, and the status lines `gpgv` printed for the real Omaview package with
 Omarchy's key, for a copy with one changed byte and for a keyring without the key; the lists
-and package texts around them are made up. The commands are tested
-from start to end against a made-up machine (`src/flow_tests.rs`, `src/flow_tests/package.rs`),
-and the reviews' tests live beside them (`src/flow_tests/review_a.rs`, `review_b.rs`,
-`review_c.rs`, `review_r2.rs`, `review_package.rs`). The
+and package texts around them are made up. For `aur`: the files of
+eleven commits of the three real recipes above (`tests/fixtures/aur/NAME/COMMIT/`), six pairs of
+neighbouring commits, each maintainer's name and address left out the same way on both sides of
+a pair; the rule passes each recipe's newest release of version and checksums and holds the first
+pair, going back, that changed more (`src/recipe.rs`, beside the rule's table of cases). The
+commands are tested
+from start to end against a made-up machine (`src/flow_tests.rs`, `src/flow_tests/package.rs`,
+`src/flow_tests/aur.rs`, where git runs for real on a recipe repository in the test's own
+folder), and the reviews' tests live beside them (`src/flow_tests/review_a.rs`, `review_b.rs`,
+`review_c.rs`, `review_r2.rs`, `review_package.rs`). One test builds a one-file recipe with the
+real `makepkg` and is left out of a plain `cargo test`, as it needs Arch:
+`cargo test real_makepkg -- --ignored`. The
 end-of-life texts are real answers of `flatpak remote-info` from Flathub for two ended runtimes,
 a renamed program and a current one. Outside the tests, clippy rejects
 `unwrap`, `expect` and any indexing or slicing that could panic. The code uses no Linux-only
@@ -289,4 +465,4 @@ interface, so the tests also run on macOS.
 Crates: `jiff` (dates, the local time zone, RFC 2822 and RFC 3339 times, `Date:` lines),
 `roxmltree` (the feed's XML), `ureq` (the HTTP requests and the fetches of `package`, with the
 system's certificate store), `rustix` (the check that sysup does not run as root, and the owner
-of the folder for fetched files).
+of the folder for fetched files), `serde_json` (the AUR's answer, which is JSON).

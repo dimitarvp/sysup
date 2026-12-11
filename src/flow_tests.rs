@@ -1,5 +1,6 @@
 //! The commands from start to end, on a made-up machine.
 
+mod aur;
 mod package;
 mod review_a;
 mod review_b;
@@ -7,16 +8,78 @@ mod review_c;
 mod review_package;
 mod review_r2;
 
-use crate::host::{Call, FetchFailure, Fetched, Host, OutputFailure};
+use crate::host::{Call, FetchFailure, Fetched, Host, OutputFailure, RecipeRecord};
+use crate::recipe::Recipe;
 use crate::server_list::{NEW_PATH, PATH};
 use crate::{Error, Exit, printable, run};
+use jiff::Timestamp;
 use jiff::civil::{Date, date};
 use jiff::tz::{Offset, TimeZone};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 /// The made-up machine's folder for fetched files.
 const FETCHED: &str = "/cache/sysup/package";
+/// The made-up machine's folder for the AUR recipes' build folders.
+const BUILDS: &str = "/cache/sysup/aur";
+/// The one program the made-up machine runs for real: git, on recipes in the test's own folder.
+const GIT: &str = "/usr/bin/git";
+
+/// The arguments of a call of git, made directly or through `env` with one setting in front.
+fn git_args(call: &Call) -> Option<&[String]> {
+    match call.args.as_slice() {
+        args if call.program == GIT => Some(args),
+        [setting, program, args @ ..]
+            if call.program == "/usr/bin/env" && setting.contains('=') && program == GIT =>
+        {
+            Some(args)
+        }
+        _ => None,
+    }
+}
+
+/// Runs git for real with no configuration of the machine or the user, the AUR's address taken
+/// to `remotes` in the test's folder, and `HOME` in that folder. Error text as the real host
+/// gives it.
+fn real_git(folder: &Path, args: &[String]) -> Result<String, String> {
+    real_git_bytes(folder, args).and_then(|out| {
+        String::from_utf8(out).map_err(|_| format!("{GIT} wrote text that is not UTF-8"))
+    })
+}
+
+/// As `real_git`, with the output as git wrote it.
+fn real_git_bytes(folder: &Path, args: &[String]) -> Result<Vec<u8>, String> {
+    let out = std::process::Command::new(GIT)
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("HOME", folder)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env(
+            "GIT_CONFIG_KEY_0",
+            format!("url.file://{}/remotes/.insteadOf", folder.display()),
+        )
+        .env("GIT_CONFIG_VALUE_0", "https://aur.archlinux.org/")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.org")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.org")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let last = stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    Err(printable(&format!("{}: {}", out.status, last.trim())))
+}
 
 const SERVER_LIST: &str = include_str!("../tests/fixtures/server_list");
 const FEED: &str = include_str!("../tests/fixtures/news_feed.xml");
@@ -96,6 +159,19 @@ struct FakeHost {
     remove_fails: Vec<String>,
     /// The files in the folder for fetched files, by name.
     fetched: RefCell<BTreeMap<String, Vec<u8>>>,
+    /// The answers of `get` for addresses other than the feed's, by address.
+    pages: HashMap<String, Result<String, String>>,
+    /// The test's own folder: the recipes' clones and the stand-in for the AUR's repositories
+    /// (`remotes`) live there, and git runs there for real. None: no git call is expected.
+    recipes: Option<PathBuf>,
+    /// What is recorded for each recipe.
+    records: RefCell<BTreeMap<(String, RecipeRecord), String>>,
+    /// The build folders and the files put into them, by recipe.
+    builds: RefCell<BTreeMap<String, Recipe>>,
+    /// The files of every build folder made, in order: they stay after the folder is removed.
+    built: RefCell<Vec<Recipe>>,
+    /// Why a build folder cannot be removed, when it cannot.
+    build_folder_stays: Option<String>,
 }
 
 impl FakeHost {
@@ -121,7 +197,27 @@ impl FakeHost {
             certificate_fails: None,
             remove_fails: Vec::new(),
             fetched: RefCell::new(BTreeMap::new()),
+            pages: HashMap::new(),
+            recipes: None,
+            records: RefCell::new(BTreeMap::new()),
+            builds: RefCell::new(BTreeMap::new()),
+            built: RefCell::new(Vec::new()),
+            build_folder_stays: None,
         }
+    }
+
+    /// The test's own folder for recipes.
+    fn recipes(&self) -> &Path {
+        self.recipes
+            .as_deref()
+            .expect("this test made no folder for recipes, so it expects no git call")
+    }
+
+    fn record(&self, name: &str, record: RecipeRecord) -> Option<String> {
+        self.records
+            .borrow()
+            .get(&(name.to_string(), record))
+            .cloned()
     }
 
     /// The call answers `out` from now on.
@@ -162,6 +258,13 @@ impl Host for FakeHost {
         self.today
     }
 
+    /// Noon UTC of today: 14:00 at the made-up +02:00.
+    fn now(&self) -> Timestamp {
+        TimeZone::UTC
+            .to_timestamp(self.today.at(12, 0, 0, 0))
+            .unwrap()
+    }
+
     fn say(&self, text: &str) {
         self.said.borrow_mut().push(text.to_string());
     }
@@ -190,6 +293,9 @@ impl Host for FakeHost {
 
     fn get(&self, url: &str) -> Result<String, String> {
         self.note(format!("GET {url}"));
+        if let Some(page) = self.pages.get(url) {
+            return page.clone();
+        }
         self.other_hand();
         self.feed.clone()
     }
@@ -204,6 +310,9 @@ impl Host for FakeHost {
     fn output(&self, call: &Call) -> Result<String, String> {
         let words = call.to_string();
         self.note(words.clone());
+        if let Some(args) = git_args(call) {
+            return real_git(self.recipes(), args);
+        }
         let mut answers = self.answers.borrow_mut();
         let Some(outs) = answers.get_mut(&words) else {
             panic!("no answer for: {words}");
@@ -216,13 +325,25 @@ impl Host for FakeHost {
         out.map_err(|why| printable(&why))
     }
 
-    /// The answer of `output`, more than the limit when it is longer.
+    /// The answer of `output`, more than the limit when it is longer; git's output that is not
+    /// UTF-8 text is told apart, as the real host does.
     fn output_up_to(&self, call: &Call, limit: u64) -> Result<String, OutputFailure> {
-        let text = self.output(call).map_err(OutputFailure::ProgramFailed)?;
-        if text.len() as u64 > limit {
+        let out = match git_args(call) {
+            Some(args) => {
+                self.note(call.to_string());
+                real_git_bytes(self.recipes(), args).map_err(OutputFailure::ProgramFailed)?
+            }
+            None => self
+                .output(call)
+                .map_err(OutputFailure::ProgramFailed)?
+                .into_bytes(),
+        };
+        if out.len() as u64 > limit {
             return Err(OutputFailure::MoreThanLimit);
         }
-        Ok(text)
+        String::from_utf8(out).map_err(|_| {
+            OutputFailure::NotText(format!("{} wrote text that is not UTF-8", call.program))
+        })
     }
 
     fn run(&self, call: &Call) -> Result<(), String> {
@@ -284,6 +405,65 @@ impl Host for FakeHost {
             ));
         }
         self.fetched.borrow_mut().remove(name);
+        Ok(())
+    }
+
+    fn recipe_clone(&self, name: &str) -> Result<String, Error> {
+        let folder = self.recipes().join("state").join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        Ok(folder.join("recipe.git").to_str().unwrap().to_string())
+    }
+
+    fn read_recipe_record(
+        &self,
+        name: &str,
+        record: RecipeRecord,
+    ) -> Result<Option<String>, Error> {
+        Ok(self.record(name, record))
+    }
+
+    fn write_recipe_record(
+        &self,
+        name: &str,
+        record: RecipeRecord,
+        text: Option<&str>,
+    ) -> Result<(), Error> {
+        let key = (name.to_string(), record);
+        let mut records = self.records.borrow_mut();
+        match text {
+            Some(text) => records.insert(key, text.to_string()),
+            None => records.remove(&key),
+        };
+        Ok(())
+    }
+
+    fn recorded_recipes(&self) -> Result<Vec<String>, Error> {
+        let mut names: Vec<String> = self
+            .records
+            .borrow()
+            .keys()
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.dedup();
+        Ok(names)
+    }
+
+    fn fresh_build_folder(&self, name: &str, files: &Recipe) -> Result<String, Error> {
+        let names: Vec<&str> = files.keys().map(String::as_str).collect();
+        self.note(format!("fresh build folder {name}: {}", names.join(" ")));
+        self.builds
+            .borrow_mut()
+            .insert(name.to_string(), files.clone());
+        self.built.borrow_mut().push(files.clone());
+        Ok(format!("{BUILDS}/{name}"))
+    }
+
+    fn remove_build_folder(&self, name: &str) -> Result<(), String> {
+        self.note(format!("remove build folder {name}"));
+        if let Some(why) = &self.build_folder_stays {
+            return Err(why.clone());
+        }
+        self.builds.borrow_mut().remove(name);
         Ok(())
     }
 }
@@ -715,6 +895,9 @@ fn a_mark_file_that_cannot_be_read_counts_as_nothing_read_with_a_note() {
         fn today(&self) -> Date {
             self.0.today()
         }
+        fn now(&self) -> Timestamp {
+            self.0.now()
+        }
         fn say(&self, text: &str) {
             self.0.say(text)
         }
@@ -755,6 +938,33 @@ fn a_mark_file_that_cannot_be_read_counts_as_nothing_read_with_a_note() {
         }
         fn remove_fetched(&self, name: &str) -> Result<(), String> {
             self.0.remove_fetched(name)
+        }
+        fn recipe_clone(&self, name: &str) -> Result<String, Error> {
+            self.0.recipe_clone(name)
+        }
+        fn read_recipe_record(
+            &self,
+            name: &str,
+            record: RecipeRecord,
+        ) -> Result<Option<String>, Error> {
+            self.0.read_recipe_record(name, record)
+        }
+        fn write_recipe_record(
+            &self,
+            name: &str,
+            record: RecipeRecord,
+            text: Option<&str>,
+        ) -> Result<(), Error> {
+            self.0.write_recipe_record(name, record, text)
+        }
+        fn recorded_recipes(&self) -> Result<Vec<String>, Error> {
+            self.0.recorded_recipes()
+        }
+        fn fresh_build_folder(&self, name: &str, files: &Recipe) -> Result<String, Error> {
+            self.0.fresh_build_folder(name, files)
+        }
+        fn remove_build_folder(&self, name: &str) -> Result<(), String> {
+            self.0.remove_build_folder(name)
         }
     }
     let host = Unreadable(FakeHost::new());

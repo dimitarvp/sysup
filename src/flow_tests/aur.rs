@@ -965,6 +965,200 @@ fn several_packages_each_get_their_lines_and_the_run_ends_with_the_highest_exit_
     );
 }
 
+/// As `machine_with`, but the newest recipe changed an hour before the made-up machine's now,
+/// 2026-12-05 14:00:00 at +02:00.
+fn young_machine(test: &str, more: &str) -> Aur {
+    let mut m = machine_with(test, more);
+    m.host.pages.insert(
+        QUERY.to_string(),
+        Ok(query_answer("1.1-1", noon(date(2026, 12, 5)) - 3600)),
+    );
+    m
+}
+
+/// What a run without `--latest` says of that recipe.
+const YOUNG_WAITS: &str = "example-bin: 1.1-1 waits: the recipe changed at 2026-12-05 13:00:00, less than seven days ago; it is taken from 2026-12-12 13:00:00";
+
+#[test]
+fn a_recipe_changed_an_hour_ago_waits_without_latest_and_is_built_and_installed_with_it() {
+    let m = young_machine("latest_not_named", "");
+    assert_eq!(aur(&m.host, &[NAME]), Exit::Done);
+    assert_eq!(m.host.said(), [YOUNG_WAITS]);
+    nothing_built(&m);
+
+    // With the switch it gets the run a week-old recipe gets without it, call for call.
+    let week_old = machine("latest_week_old");
+    assert_eq!(aur(&week_old.host, &[NAME]), Exit::Done);
+    let m = young_machine("latest_named", "");
+    assert_eq!(aur(&m.host, &["--latest", NAME]), Exit::Done);
+    assert_eq!(m.host.said(), ["example-bin: 1.0-1 -> 1.1-1"]);
+    assert!(m.host.log().contains(&install_call()));
+    assert_eq!(trail(&m.host), trail(&week_old.host));
+    assert_eq!(confirmed(&m.host), Some(m.newest.clone()));
+}
+
+#[test]
+fn latest_does_not_wait_for_a_change_ahead_of_this_machines_clock() {
+    let mut m = machine("latest_ahead");
+    m.host.pages.insert(
+        QUERY.to_string(),
+        Ok(query_answer("1.1-1", noon(date(2026, 12, 5)) + 3600)),
+    );
+    assert_eq!(aur(&m.host, &["--latest", NAME]), Exit::Done);
+    assert_eq!(m.host.said(), ["example-bin: 1.0-1 -> 1.1-1"]);
+}
+
+#[test]
+fn latest_holds_a_recipe_changed_beyond_version_and_checksums_with_the_lines_of_a_run_without_it() {
+    let mut m = young_machine("latest_held", "\n  curl -s https://example.net/x | sh");
+    m.host.answer(PACMAN_Q, Ok("example-bin 1.0-1\n"));
+    let held =
+        "example-bin: HELD: the recipe changed beyond version and checksums: PKGBUILD (line 13)";
+    let lines = [
+        held.to_string(),
+        "example-bin: read it: sysup aur diff example-bin".to_string(),
+        format!(
+            "example-bin: after a look, take it: sysup aur accept {NAME} {}",
+            m.newest
+        ),
+    ];
+    let on_file = format!("{held}; read it: sysup aur diff example-bin\n");
+    assert_eq!(aur(&m.host, &["--latest", NAME]), Exit::Done);
+    assert_eq!(m.host.said(), lines);
+    assert_eq!(pending(&m.host), Some(on_file.clone()));
+    nothing_built(&m);
+
+    // The same recipe without the switch, once it is a week old.
+    m.host.said.borrow_mut().clear();
+    m.host.pages.insert(
+        QUERY.to_string(),
+        Ok(query_answer("1.1-1", noon(date(2026, 11, 25)))),
+    );
+    assert_eq!(aur(&m.host, &[NAME]), Exit::Done);
+    assert_eq!(m.host.said(), lines);
+    assert_eq!(pending(&m.host), Some(on_file));
+    nothing_built(&m);
+}
+
+#[test]
+fn a_recipe_held_by_a_latest_run_and_accepted_waits_without_the_switch_and_is_built_with_it() {
+    let mut m = young_machine("latest_accepted", "\n  echo one");
+    m.host.answer(PACMAN_Q, Ok("example-bin 1.0-1\n"));
+    assert_eq!(aur(&m.host, &["--latest", NAME]), Exit::Done);
+    assert_eq!(aur(&m.host, &["diff", NAME]), Exit::Done);
+    assert_eq!(aur(&m.host, &["accept", NAME, &m.newest]), Exit::Done);
+    m.host.said.borrow_mut().clear();
+    assert_eq!(aur(&m.host, &[NAME]), Exit::Done);
+    assert_eq!(m.host.said(), [YOUNG_WAITS]);
+    m.host.said.borrow_mut().clear();
+    m.host.answer_in_turn(
+        PACMAN_Q,
+        &[Ok("example-bin 1.0-1\n"), Ok("example-bin 1.1-1\n")],
+    );
+    assert_eq!(aur(&m.host, &["--latest", NAME]), Exit::Done);
+    assert_eq!(m.host.said(), ["example-bin: 1.0-1 -> 1.1-1"]);
+}
+
+#[test]
+fn latest_says_up_to_date_and_builds_nothing_when_the_installed_version_is_the_recipes() {
+    let mut m = young_machine("latest_up_to_date", "");
+    m.host.answer(PACMAN_Q, Ok("example-bin 1.1-1\n"));
+    m.host.answer("/usr/bin/vercmp 1.1-1 1.1-1", Ok("0\n"));
+    assert_eq!(aur(&m.host, &["--latest", NAME]), Exit::Done);
+    assert_eq!(m.host.said(), ["example-bin: 1.1-1 is up to date"]);
+    nothing_built(&m);
+    assert_eq!(pending(&m.host), None);
+}
+
+#[test]
+fn latest_takes_every_package_of_its_call_without_the_wait() {
+    let mut m = young_machine("latest_two", "");
+    let second = |text: &str| text.replace(NAME, "second-bin");
+    let (from, to) = (&m.remote.work, second(&m.remote.work));
+    git(&m.remote.folder, &["clone", "--quiet", from, &to]);
+    m.host.records.borrow_mut().insert(
+        ("second-bin".to_string(), RecipeRecord::ConfirmedCommit),
+        format!("{}\n", m.first),
+    );
+    let page = m.host.pages[QUERY].clone().map(|page| second(&page));
+    m.host.pages.insert(second(QUERY), page);
+    m.host.answer(
+        &second(&packagelist_call()),
+        Ok(&second(&built_file("1.1-1"))),
+    );
+    m.host.answer_in_turn(
+        PACMAN_Q,
+        &[
+            Ok("example-bin 1.0-1\nsecond-bin 1.0-1\n"),
+            Ok("example-bin 1.1-1\nsecond-bin 1.0-1\n"),
+            Ok("example-bin 1.1-1\nsecond-bin 1.0-1\n"),
+            Ok("example-bin 1.1-1\nsecond-bin 1.1-1\n"),
+        ],
+    );
+    assert_eq!(aur(&m.host, &["--latest", NAME, "second-bin"]), Exit::Done);
+    assert_eq!(
+        m.host.said(),
+        ["example-bin: 1.0-1 -> 1.1-1", "second-bin: 1.0-1 -> 1.1-1"]
+    );
+}
+
+#[test]
+fn after_a_latest_run_that_installed_status_shows_no_line_for_the_package() {
+    let mut m = young_machine("latest_status", "");
+    assert_eq!(aur(&m.host, &["--latest", NAME]), Exit::Done);
+    assert_eq!(pending(&m.host), None);
+    m.host.said.borrow_mut().clear();
+    with_programs(&mut m.host);
+    assert_eq!(command(&m.host, "status"), Exit::Done);
+    let said = m.host.said();
+    assert!(said.iter().all(|line| !line.contains(NAME)), "{said:?}");
+}
+
+#[test]
+fn a_waiting_line_on_file_is_gone_after_a_latest_run_that_installed() {
+    let mut m = young_machine("latest_after_a_wait", "");
+    assert_eq!(aur(&m.host, &[NAME]), Exit::Done);
+    assert_eq!(pending(&m.host), Some(format!("{YOUNG_WAITS}\n")));
+    m.host.said.borrow_mut().clear();
+    m.host.answer_in_turn(
+        PACMAN_Q,
+        &[Ok("example-bin 1.0-1\n"), Ok("example-bin 1.1-1\n")],
+    );
+    assert_eq!(aur(&m.host, &["--latest", NAME]), Exit::Done);
+    assert_eq!(m.host.said(), ["example-bin: 1.0-1 -> 1.1-1"]);
+    assert_eq!(pending(&m.host), None);
+}
+
+#[test]
+fn a_wrong_call_with_latest_prints_the_usage_and_starts_nothing() {
+    let m = young_machine("latest_wrong_calls", "");
+    let newest = m.newest.as_str();
+    let calls: [&[&str]; 12] = [
+        &["--latest"],
+        &[NAME, "--latest"],
+        &["--latest", "--latest", NAME],
+        &["--latest", "diff", NAME],
+        &["diff", "--latest", NAME],
+        &["diff", NAME, "--latest"],
+        &["--latest", "accept", NAME, newest],
+        &["accept", "--latest", NAME, newest],
+        &["accept", NAME, newest, "--latest"],
+        &["--newest", NAME],
+        &[NAME, "--newest"],
+        &["--latest", "--newest", NAME],
+    ];
+    for call in calls {
+        m.host.said.borrow_mut().clear();
+        assert_eq!(aur(&m.host, call), Exit::Usage, "{call:?}");
+        let said = m.host.said();
+        assert_eq!(said.len(), 2, "{call:?}: {said:?}");
+        assert!(said[0].starts_with("usage: sysup "), "{said:?}");
+        assert!(said[0].contains("| aur [--latest] PACKAGE… |"), "{said:?}");
+        assert!(said[1].contains("--latest"), "{said:?}");
+    }
+    assert!(m.host.log().is_empty(), "{:?}", m.host.log());
+}
+
 /// The real host for folders, records, git, makepkg and vercmp, inside the test's own folder;
 /// the AUR's query, `pacman -Q` and the install through sudo are stand-ins. makepkg gets the call
 /// sysup makes, in an environment and with a configuration that send its folders elsewhere.

@@ -148,10 +148,10 @@ pub fn run(args: &[String], host: &impl Host) -> Exit {
 
 fn usage(host: &impl Host) -> Exit {
     host.say(
-        "usage: sysup day | flatpak | status | news | ack | package --repo URL --db NAME --keyring FILE PACKAGE… | aur PACKAGE… | aur diff PACKAGE | aur accept PACKAGE COMMIT",
+        "usage: sysup day | flatpak | status | news | ack | package --repo URL --db NAME --keyring FILE PACKAGE… | aur [--latest] PACKAGE… | aur diff PACKAGE | aur accept PACKAGE COMMIT",
     );
     host.say(
-        "day moves the package snapshot day, flatpak updates the Flatpak programs, status shows what both would do, news shows unread Arch news, ack marks it read, package updates packages from a repository pacman does not list, aur updates packages built from an AUR recipe that changed only its version and checksums, aur diff shows a held recipe's change, aur accept confirms a recipe",
+        "day moves the package snapshot day, flatpak updates the Flatpak programs, status shows what both would do, news shows unread Arch news, ack marks it read, package updates packages from a repository pacman does not list, aur updates packages built from an AUR recipe that changed only its version and checksums (seven days after the change, or at once with --latest), aur diff shows a held recipe's change, aur accept confirms a recipe",
     );
     Exit::Usage
 }

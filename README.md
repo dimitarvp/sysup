@@ -6,7 +6,8 @@ permissions are not exactly those of the installed one. It also updates single p
 pacman repository that is not on the system's list, each checked against that repository's
 list and its maker's signature, and programs built here from a recipe of the AUR, Arch's user
 repository, by itself only when the newest recipe changed nothing but its version and its
-checksums and has been on the AUR for seven times 24 hours.
+checksums and has been on the AUR for seven times 24 hours (`--latest` drops that wait for the
+programs it names).
 
 It is for a machine whose pacman server list (`/etc/pacman.d/mirrorlist`) names exactly one
 server: the [Arch Linux Archive](https://archive.archlinux.org/)'s snapshot of one day, such as
@@ -28,12 +29,12 @@ moves the day in that line; pacman does the rest.
 | `sysup news` | Prints the unread items of Arch's news feed, oldest first | `== 2026-10-21  Update to php ≥ 8.5.12 and/or php-legacy ≥ 8.3.36 to prevent remote code execution` |
 | `sysup ack` | Marks every item of the feed as read and names each item it newly marks | `news: marked as read: 2026-10-21 "Update to php ≥ 8.5.12 …"` |
 | `sysup package --repo URL --db NAME --keyring FILE PACKAGE…` | Updates each named package from that repository when its new build is a week old and passes every check (see below) | `package omaview: 0.1.2-1 -> 0.1.3-1 installed` |
-| `sysup aur PACKAGE…` | Builds and installs each named package from its AUR recipe when the newest recipe differs from the confirmed one only in its version and checksums and has been on the AUR for seven times 24 hours (see below) | `enpass-bin: 6.12.6.2258-1 -> 6.12.7.2300-1` |
+| `sysup aur [--latest] PACKAGE…` | Builds and installs each named package from its AUR recipe when the newest recipe differs from the confirmed one only in its version and checksums and has been on the AUR for seven times 24 hours; `--latest` drops the seven days (see below) | `enpass-bin: 6.12.6.2258-1 -> 6.12.7.2300-1` |
 | `sysup aur diff PACKAGE` | Shows what changed between the confirmed recipe and the newest one, and notes that newest commit as the one `accept` takes; changes nothing else | `--- PKGBUILD: confirmed line 9, newest line 9` |
 | `sysup aur accept PACKAGE COMMIT` | Confirms that commit of the recipe when it is the one `diff` showed last; builds nothing | `enpass-bin: 3e1f4f2… is the confirmed recipe now; nothing is built now: …` |
 
-Only `package` takes options; there is no settings file and there are no environment switches.
-Any other command line prints a two-line usage text and ends with exit code 2.
+Only `package` and `aur` take options; there is no settings file and there are no environment
+switches. Any other command line prints a two-line usage text and ends with exit code 2.
 
 Exit codes: 0 when the work is done, when there is nothing to do, and when something is held.
 1 for an error: the server list is not in the form above, a file could not be read or written,
@@ -264,7 +265,7 @@ For each package, in the order given:
 5. `vercmp` compares that version with the installed one; only a newer one goes on.
 6. Seven days, counted as seven times 24 hours: the candidate is taken once `LastModified` plus
    604,800 seconds lies in the past. Until then the line names the day and time, in the machine's
-   time zone, from which it is taken.
+   time zone, from which it is taken. `--latest` skips this step (see below).
 7. The confirmed commit is the recipe's commit that `aur` last installed, or that you named with
    `sysup aur accept`; it is kept in `…/sysup/aur/NAME/confirmed_commit`. Without one the package
    is held.
@@ -279,6 +280,19 @@ For each package, in the order given:
 10. `sudo /usr/bin/pacman -U --noconfirm FILE` installs it; then `pacman -Q` must give the
     candidate's version, and the candidate becomes the confirmed commit.
 11. The build folder is removed, whatever the outcome.
+
+**Without the seven days: `--latest`.** A program whose maker ships a new version every few days
+would never be updated, because its newest recipe is never seven days old. `--latest` is for such
+a program:
+
+```
+sysup aur --latest PACKAGE…
+```
+
+It skips step 6 for every package of that call and changes nothing else. A recipe that changed
+more than its version and checksums is still held, with the same lines and the same way out.
+`--latest` stands before the first package name; programs that keep the seven days go into a call
+of their own without it. sysup does not remember the switch: a later run without it waits again.
 
 **The rule: only version and checksums.** Between the confirmed commit and the candidate:
 
@@ -353,15 +367,16 @@ that candidate in `…/sysup/aur/NAME/shown_commit`. `sysup aur accept NAME COMM
 a commit of the recipe's branch as last fetched; any other commit, such as a newer one a later
 run fetched and offers in its `HELD` lines, is refused with the line that says to run
 `sysup aur diff NAME` again. So it is always `diff` first, then `accept`. `accept` builds
-nothing: the next `sysup aur NAME` builds it, under the same seven days, and compares any later
-release with it. This is also how a program gets its first confirmed commit: read the whole
-recipe with `diff`, then `accept`.
+nothing: the next `sysup aur NAME` builds it, under the same seven days unless `--latest` drops
+them, and compares any later release with it. This is also how a program gets its first confirmed
+commit: read the whole recipe with `diff`, then `accept`.
 
 **What the rule cannot protect against.** It holds what a recipe's text could newly run; it
 cannot judge what a new version downloads. A new version and new checksums point the unchanged
 source address at another release of the program, and the maintainer writes the checksums too:
 a bad release of the program, or a maintainer account in the wrong hands that names one, is
-built once it is seven days old. The seven days give the AUR's users time to notice. What the
+built once it is seven days old. The seven days give the AUR's users time to notice. A run with
+`--latest` builds it at once, before they have had that time. What the
 confirmed recipe already does, it goes on doing, with every new plain value: one that puts
 `pkgver` into a path outside its build folders gets `..` as readily as `1.2`. `makepkg` reads
 your own configuration and environment for everything but the five folders of step 9. And as

@@ -1,7 +1,7 @@
 //! `sysup aur`: updates programs built from a recipe of the AUR (Arch's user repository) when the
 //! newest recipe differs from the confirmed one only in its version and its checksums and has been
-//! on the AUR for seven times 24 hours; anything else is held with a line, and `sysup aur diff`
-//! and `sysup aur accept` lead out of a hold.
+//! on the AUR for seven times 24 hours (`--latest` drops that wait); anything else is held with a
+//! line, and `sysup aur diff` and `sysup aur accept` lead out of a hold.
 
 use crate::host::{Call, Host, OutputFailure, RecipeRecord};
 use crate::package::{
@@ -43,8 +43,9 @@ const NAMED_HUNKS: usize = 5;
 
 /// The command line after `aur`.
 pub enum Request {
-    /// `sysup aur PACKAGE…`: the step of the update run.
-    Update(Vec<String>),
+    /// `sysup aur [--latest] PACKAGE…`: the step of the update run; `latest` drops the seven days'
+    /// wait for these packages and nothing else.
+    Update { names: Vec<String>, latest: bool },
     /// `sysup aur diff PACKAGE`.
     Diff(String),
     /// `sysup aur accept PACKAGE COMMIT`.
@@ -53,13 +54,18 @@ pub enum Request {
 
 impl Request {
     /// None for a bad call: no package, a name that is not one plain file name, a commit that is
-    /// not 40 hexadecimal digits, a `diff` or `accept` with other arguments.
+    /// not 40 hexadecimal digits, a `diff` or `accept` with other arguments, `--latest` anywhere
+    /// but in front of the packages.
     pub fn parse(args: &[String]) -> Option<Request> {
-        match args {
-            [word, name] if word == "diff" => {
+        let (latest, words) = match args {
+            [word, rest @ ..] if word == "--latest" => (true, rest),
+            _ => (false, args),
+        };
+        match words {
+            [word, name] if word == "diff" && !latest => {
                 plain_file_name(name).then(|| Request::Diff(name.clone()))
             }
-            [word, name, commit] if word == "accept" => {
+            [word, name, commit] if word == "accept" && !latest => {
                 (plain_file_name(name) && full_commit(commit)).then(|| Request::Accept {
                     name: name.clone(),
                     commit: commit.to_ascii_lowercase(),
@@ -70,14 +76,17 @@ impl Request {
             names => names
                 .iter()
                 .all(|name| plain_file_name(name))
-                .then(|| Request::Update(names.to_vec())),
+                .then(|| Request::Update {
+                    names: names.to_vec(),
+                    latest,
+                }),
         }
     }
 }
 
 pub fn run(host: &impl Host, request: &Request) -> Exit {
     match request {
-        Request::Update(names) => update(host, names),
+        Request::Update { names, latest } => update(host, names, *latest),
         Request::Diff(name) => diff(host, name),
         Request::Accept { name, commit } => accept(host, name, commit),
     }
@@ -155,11 +164,11 @@ impl PackageEnding {
 /// Updates each package in turn; the exit code is the highest of theirs. The lines of a package
 /// that ended with exit code 1 are said again after the last package, so that a later package's
 /// makepkg output cannot push them out of the run's last lines.
-fn update(host: &impl Host, names: &[String]) -> Exit {
+fn update(host: &impl Host, names: &[String], latest: bool) -> Exit {
     let mut exit = Exit::Done;
     let mut said_again = Vec::new();
     for (index, name) in names.iter().enumerate() {
-        let ending = match update_one(host, name) {
+        let ending = match update_one(host, name, latest) {
             Ok(ending) | Err(ending) => ending,
         };
         let mut faults = Vec::new();
@@ -199,7 +208,7 @@ fn update(host: &impl Host, names: &[String]) -> Exit {
 }
 
 /// One package from start to end; an `Err` is an ending reached before the last step.
-fn update_one(host: &impl Host, name: &str) -> Result<PackageEnding, PackageEnding> {
+fn update_one(host: &impl Host, name: &str, latest: bool) -> Result<PackageEnding, PackageEnding> {
     let Some(installed) = installed_version(host, name).map_err(PackageEnding::not_updated)? else {
         return Ok(PackageEnding::done("not installed, nothing to update"));
     };
@@ -250,7 +259,7 @@ fn update_one(host: &impl Host, name: &str) -> Result<PackageEnding, PackageEndi
         .changed
         .checked_add(SEVEN_DAYS)
         .unwrap_or(Timestamp::MAX);
-    if host.now() < taken {
+    if !latest && host.now() < taken {
         let zone = host.time_zone();
         return Ok(PackageEnding::waits(format!(
             "{version} waits: the recipe changed at {}, less than seven days ago; it is taken from {}",

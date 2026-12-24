@@ -103,6 +103,7 @@ impl Host for Over<'_> {
     fn remove_build_folder(&self, name: &str) -> Result<(), String> {
         self.fake.remove_build_folder(name)
     }
+    rebuild_methods_of!(fake);
 }
 
 /// A feed of items given as (pubDate, title).

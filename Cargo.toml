@@ -1,8 +1,8 @@
 [package]
 name = "sysup"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
-description = "Moves an Arch workstation's dated package snapshot a week behind Arch and updates its Flatpak programs, single packages from other repositories and programs built from AUR recipes, holding what needs a human look"
+description = "Moves an Arch workstation's dated package snapshot a week behind Arch and updates its Flatpak programs, single packages from other repositories, programs built from AUR recipes and Flatpak programs built from a maker's .deb, holding what needs a human look"
 publish = false
 
 [dependencies]

@@ -202,7 +202,7 @@ fn version_line<'a, 'v>(
 }
 
 /// The quote around a value, if it has matching ones, and the value inside.
-fn unquoted(value: &str) -> (&'static str, &str) {
+pub fn unquoted(value: &str) -> (&'static str, &str) {
     for quote in ["'", "\""] {
         if let Some(inner) = value
             .strip_prefix(quote)

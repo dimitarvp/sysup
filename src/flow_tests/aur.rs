@@ -1308,6 +1308,7 @@ impl Host for RealBuild {
     fn remove_build_folder(&self, name: &str) -> Result<(), String> {
         self.real.remove_build_folder(name)
     }
+    rebuild_methods_of!(real);
 }
 
 /// A recipe of one text file, 1.0 with pkgrel 1 and then 2.

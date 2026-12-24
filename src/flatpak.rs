@@ -419,6 +419,22 @@ pub fn installed_commit(host: &impl Host, app: &Installed) -> Result<String, Err
     })
 }
 
+/// The commit of the program `id` in the user's installation; None when flatpak says it is not
+/// installed there: its error line ends in these words, any other error is a fault.
+pub fn user_commit(host: &impl Host, id: &str) -> Result<Option<String>, String> {
+    let call = Call::new(FLATPAK, &["info", "--user", "--show-commit", id]);
+    match host.output(&call) {
+        Ok(out) => commit_in(&out).map(Some).ok_or_else(|| {
+            format!(
+                "flatpak info gave no commit sysup can read: {}",
+                crate::package::shown(out.trim())
+            )
+        }),
+        Err(why) if why.trim_end().ends_with("not installed") => Ok(None),
+        Err(why) => Err(format!("flatpak info failed ({why})")),
+    }
+}
+
 /// A line of `flatpak remote-info` that marks the build as ended (`End-of-life:`, `End-of-life-rebase:`).
 fn end_of_life(text: &str) -> Option<String> {
     text.lines()
@@ -440,7 +456,7 @@ fn build_date(text: &str) -> Option<Timestamp> {
 }
 
 /// A full commit: 64 lowercase hex digits, and nothing else on the output.
-fn commit_in(out: &str) -> Option<String> {
+pub fn commit_in(out: &str) -> Option<String> {
     let commit = out.trim();
     let valid = commit.len() == 64
         && commit

@@ -10,6 +10,7 @@
 )]
 
 mod aur;
+mod child;
 mod day;
 mod flatpak;
 #[cfg(test)]
@@ -18,6 +19,7 @@ mod host;
 mod news;
 mod package;
 mod permissions;
+mod rebuild;
 mod recipe;
 mod server_list;
 
@@ -133,6 +135,14 @@ pub fn run(args: &[String], host: &impl Host) -> Exit {
             None => usage(host),
         };
     }
+    if let [command, rest @ ..] = args
+        && command == "rebuild"
+    {
+        return match rebuild::Request::parse(rest) {
+            Some(request) => rebuild::update(host, &request),
+            None => usage(host),
+        };
+    }
     let [command] = args else {
         return usage(host);
     };
@@ -148,10 +158,10 @@ pub fn run(args: &[String], host: &impl Host) -> Exit {
 
 fn usage(host: &impl Host) -> Exit {
     host.say(
-        "usage: sysup day | flatpak | status | news | ack | package --repo URL --db NAME --keyring FILE PACKAGE… | aur [--latest] PACKAGE… | aur diff PACKAGE | aur accept PACKAGE COMMIT",
+        "usage: sysup day | flatpak | status | news | ack | package --repo URL --db NAME --keyring FILE PACKAGE… | aur [--latest] PACKAGE… | aur diff PACKAGE | aur accept PACKAGE COMMIT | rebuild --recipe NAME --from PREFIX --manifest FILE APP_ID",
     );
     host.say(
-        "day moves the package snapshot day, flatpak updates the Flatpak programs, status shows what both would do, news shows unread Arch news, ack marks it read, package updates packages from a repository pacman does not list, aur updates packages built from an AUR recipe that changed only its version and checksums (seven days after the change, or at once with --latest), aur diff shows a held recipe's change, aur accept confirms a recipe",
+        "day moves the package snapshot day, flatpak updates the Flatpak programs, status shows what both would do, news shows unread Arch news, ack marks it read, package updates packages from a repository pacman does not list, aur updates packages built from an AUR recipe that changed only its version and checksums (seven days after the change, or at once with --latest), aur diff shows a held recipe's change, aur accept confirms a recipe, rebuild builds and installs a Flatpak program made here from its maker's .deb again when its AUR recipe names another .deb, whose address must start with PREFIX",
     );
     Exit::Usage
 }
@@ -186,17 +196,22 @@ fn day(host: &impl Host) -> Exit {
 }
 
 fn status(host: &impl Host) -> Exit {
-    match look_at_day(host) {
+    let exit = match look_at_day(host) {
         Ok((_, outcome)) => {
             host.say(&day_line(&outcome.decision, Mode::Look));
             if let Some(note) = note_line(&outcome.waiting) {
                 host.say(&note);
             }
+            let exit = flatpak(host, Mode::Look);
+            for line in aur::status_lines(host) {
+                host.say(&line);
+            }
+            exit
         }
-        Err(e) => return fault(host, "packages", &e),
-    }
-    let exit = flatpak(host, Mode::Look);
-    for line in aur::status_lines(host) {
+        Err(e) => fault(host, "packages", &e),
+    };
+    // Said whatever came before: a program that was not rebuilt stays in the run's last lines.
+    for line in rebuild::status_lines(host) {
         host.say(&line);
     }
     exit

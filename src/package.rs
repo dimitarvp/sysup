@@ -366,7 +366,7 @@ pub(crate) fn compare_versions(
 }
 
 /// The SHA-256 sum of a file by `sha256sum`, in lower case.
-fn checksum(host: &impl Host, path: &str) -> Result<String, String> {
+pub(crate) fn checksum(host: &impl Host, path: &str) -> Result<String, String> {
     let answer = host
         .output(&Call::new(SHA256SUM, &[path]))
         .map_err(|why| format!("sha256sum failed ({why})"))?;
@@ -591,12 +591,12 @@ pub(crate) fn plain_file_name(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._+:@-".contains(c))
 }
 
-fn sha256_hex(text: &str) -> bool {
+pub(crate) fn sha256_hex(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// `https://` and a host (a name or address, a port after `:`), then any path.
-fn https_address(text: &str) -> bool {
+pub(crate) fn https_address(text: &str) -> bool {
     let Some(rest) = text.strip_prefix("https://") else {
         return false;
     };

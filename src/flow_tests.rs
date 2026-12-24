@@ -1,14 +1,75 @@
 //! The commands from start to end, on a made-up machine.
 
+/// The `Host` methods that only `sysup rebuild` calls, handed to the host in the field, for a test
+/// host that wraps another one.
+macro_rules! rebuild_methods_of {
+    ($host:tt) => {
+        fn rebuild_clone(&self, app: &str) -> Result<String, Error> {
+            self.$host.rebuild_clone(app)
+        }
+        fn read_rebuild_record(
+            &self,
+            app: &str,
+            record: RebuildRecord,
+        ) -> Result<Option<String>, Error> {
+            self.$host.read_rebuild_record(app, record)
+        }
+        fn write_rebuild_record(
+            &self,
+            app: &str,
+            record: RebuildRecord,
+            text: Option<&str>,
+        ) -> Result<(), Error> {
+            self.$host.write_rebuild_record(app, record, text)
+        }
+        fn recorded_rebuilds(&self) -> Result<Vec<String>, Error> {
+            self.$host.recorded_rebuilds()
+        }
+        fn fresh_sources(
+            &self,
+            app: &str,
+            manifest: &str,
+            download: &str,
+        ) -> Result<String, Error> {
+            self.$host.fresh_sources(app, manifest, download)
+        }
+        fn remove_sources(&self, app: &str) -> Result<(), String> {
+            self.$host.remove_sources(app)
+        }
+        fn fetch_to(
+            &self,
+            url: &str,
+            path: &str,
+            limit: u64,
+            time: Duration,
+        ) -> Result<u64, FetchFailure> {
+            self.$host.fetch_to(url, path, limit, time)
+        }
+        fn run_logged(
+            &self,
+            call: &Call,
+            folder: &str,
+            log: &str,
+            limit: Duration,
+        ) -> Result<(), LoggedFailure> {
+            self.$host.run_logged(call, folder, log, limit)
+        }
+    };
+}
+
 mod aur;
 mod package;
+mod rebuild;
 mod review_a;
 mod review_b;
 mod review_c;
 mod review_package;
 mod review_r2;
 
-use crate::host::{Call, FetchFailure, Fetched, Host, OutputFailure, RecipeRecord};
+use crate::host::{
+    Call, FetchFailure, Fetched, Host, LoggedFailure, OutputFailure, RealHost, RebuildRecord,
+    RecipeRecord,
+};
 use crate::recipe::Recipe;
 use crate::server_list::{NEW_PATH, PATH};
 use crate::{Error, Exit, printable, run};
@@ -18,6 +79,15 @@ use jiff::tz::{Offset, TimeZone};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+/// The tests that run a real program with a log and a time limit take turns: at its limit such a
+/// run ends every child of the test process that is outside its own process group.
+pub fn one_logged_program_at_a_time() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The made-up machine's folder for fetched files.
 const FETCHED: &str = "/cache/sysup/package";
@@ -172,6 +242,17 @@ struct FakeHost {
     built: RefCell<Vec<Recipe>>,
     /// Why a build folder cannot be removed, when it cannot.
     build_folder_stays: Option<String>,
+    /// The real host inside the test's own folder: `sysup rebuild`'s clones, records and source
+    /// folders are real files. None: this test expects no `sysup rebuild` run.
+    rebuilds: Option<RealHost>,
+    /// The shell script that runs, with a real log, in place of flatpak-builder.
+    builder: String,
+    /// A time limit that takes the place of the one sysup gives flatpak-builder.
+    builder_limit: Option<Duration>,
+    /// The file `fetch_to` fetches is longer than its limit.
+    fetched_past_limit: bool,
+    /// Why the source folder of a rebuild cannot be removed, when it cannot.
+    sources_stay: Option<String>,
 }
 
 impl FakeHost {
@@ -203,7 +284,18 @@ impl FakeHost {
             builds: RefCell::new(BTreeMap::new()),
             built: RefCell::new(Vec::new()),
             build_folder_stays: None,
+            rebuilds: None,
+            builder: "echo 'Pruning cache'".to_string(),
+            builder_limit: None,
+            fetched_past_limit: false,
+            sources_stay: None,
         }
+    }
+
+    fn rebuilds(&self) -> &RealHost {
+        self.rebuilds
+            .as_ref()
+            .expect("this test made no folder for rebuilds, so it expects no rebuild")
     }
 
     /// The test's own folder for recipes.
@@ -465,6 +557,91 @@ impl Host for FakeHost {
         }
         self.builds.borrow_mut().remove(name);
         Ok(())
+    }
+
+    fn rebuild_clone(&self, app: &str) -> Result<String, Error> {
+        self.rebuilds().rebuild_clone(app)
+    }
+
+    fn read_rebuild_record(
+        &self,
+        app: &str,
+        record: RebuildRecord,
+    ) -> Result<Option<String>, Error> {
+        self.rebuilds().read_rebuild_record(app, record)
+    }
+
+    fn write_rebuild_record(
+        &self,
+        app: &str,
+        record: RebuildRecord,
+        text: Option<&str>,
+    ) -> Result<(), Error> {
+        self.rebuilds().write_rebuild_record(app, record, text)
+    }
+
+    fn recorded_rebuilds(&self) -> Result<Vec<String>, Error> {
+        match &self.rebuilds {
+            Some(real) => real.recorded_rebuilds(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn fresh_sources(&self, app: &str, manifest: &str, download: &str) -> Result<String, Error> {
+        self.note(format!("fresh sources {app} from {manifest}"));
+        self.rebuilds().fresh_sources(app, manifest, download)
+    }
+
+    fn remove_sources(&self, app: &str) -> Result<(), String> {
+        self.note(format!("remove sources {app}"));
+        match &self.sources_stay {
+            Some(why) => Err(why.clone()),
+            None => self.rebuilds().remove_sources(app),
+        }
+    }
+
+    /// The answers of `fetch`, stored in a real file.
+    fn fetch_to(
+        &self,
+        url: &str,
+        path: &str,
+        limit: u64,
+        time: Duration,
+    ) -> Result<u64, FetchFailure> {
+        self.note(format!(
+            "fetch {url} -> {path}, at most {limit} bytes in {time:?}"
+        ));
+        if let Some(why) = &self.store_fails {
+            return Err(FetchFailure::NotStored(why.clone()));
+        }
+        if let Some(why) = &self.certificate_fails {
+            return Err(FetchFailure::CertificateNotAccepted(why.clone()));
+        }
+        let Some(body) = self.bodies.get(url) else {
+            panic!("no answer for: {url}");
+        };
+        let body = body.clone().map_err(FetchFailure::NoAnswer)?;
+        std::fs::write(path, &body).unwrap();
+        Ok(if self.fetched_past_limit {
+            limit + 1
+        } else {
+            body.len() as u64
+        })
+    }
+
+    /// Runs the stand-in script for real, in the folder, with the log and the limit.
+    fn run_logged(
+        &self,
+        call: &Call,
+        folder: &str,
+        log: &str,
+        limit: Duration,
+    ) -> Result<(), LoggedFailure> {
+        self.note(format!("in {folder}: {call} >{log}, at most {limit:?}"));
+        let _turn = one_logged_program_at_a_time();
+        let script = Call::new("/bin/sh", &["-c", &self.builder]);
+        let limit = self.builder_limit.unwrap_or(limit);
+        self.rebuilds().run_logged(&script, folder, log, limit)
     }
 }
 
@@ -966,6 +1143,7 @@ fn a_mark_file_that_cannot_be_read_counts_as_nothing_read_with_a_note() {
         fn remove_build_folder(&self, name: &str) -> Result<(), String> {
             self.0.remove_build_folder(name)
         }
+        rebuild_methods_of!(0);
     }
     let host = Unreadable(FakeHost::new());
     assert_eq!(run(&["day".to_string()], &host), Exit::Done);

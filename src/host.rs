@@ -1,7 +1,7 @@
 //! Everything that touches the machine: the clock, files, program calls, the network, the terminal.
 
 use crate::recipe::Recipe;
-use crate::{Error, printable};
+use crate::{Error, child, printable};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
@@ -27,6 +27,16 @@ const FETCHED_FOLDER: &str = "package";
 const RECIPES_FOLDER: &str = "aur";
 /// The clone of a recipe's repository, inside the recipe's folder.
 const CLONE_FOLDER: &str = "recipe.git";
+/// The folder, inside sysup's state folder and inside its cache folder, that holds a folder per
+/// program `sysup rebuild` builds: the recipe's clone and the records in the state folder, the
+/// build's folders in the cache folder.
+const REBUILDS_FOLDER: &str = "rebuild";
+/// The folder with the files a rebuild is made from, inside the program's cache folder.
+pub const SOURCES_FOLDER: &str = "sources";
+/// The most files a manifest's folder may hold.
+const SOURCES_LIMIT: usize = 64;
+/// The largest file a manifest's folder may hold.
+const SOURCE_SIZE_LIMIT: u64 = 1024 * 1024;
 
 /// What sysup records for an AUR recipe beside its clone, one file each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -49,6 +59,24 @@ impl RecipeRecord {
             RecipeRecord::HeldOrWaitingLine => "held_or_waiting_line",
             RecipeRecord::ShownCommit => "shown_commit",
             RecipeRecord::VersionDifference => "version_difference",
+        }
+    }
+}
+
+/// What sysup records for a program that `sysup rebuild` builds, one file each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebuildRecord {
+    /// The release the last build was made from and the Flatpak commit it installed.
+    LastBuild,
+    /// The line of the last run when it did not end well, for `sysup status`.
+    KeptLine,
+}
+
+impl RebuildRecord {
+    fn file_name(self) -> &'static str {
+        match self {
+            RebuildRecord::LastBuild => "last_build",
+            RebuildRecord::KeptLine => "kept_line",
         }
     }
 }
@@ -149,6 +177,49 @@ pub trait Host {
     fn fresh_build_folder(&self, name: &str, files: &Recipe) -> Result<String, Error>;
     /// Removes the build folder of the recipe `name`; a missing one is no error.
     fn remove_build_folder(&self, name: &str) -> Result<(), String>;
+    /// The folder for the clone of the recipe that the Flatpak program `app` is rebuilt from, apart
+    /// from `sysup aur`'s clones; its parent is made (mode 700) when missing.
+    fn rebuild_clone(&self, app: &str) -> Result<String, Error>;
+    /// What is recorded for the rebuilt program `app`; None when nothing is.
+    fn read_rebuild_record(
+        &self,
+        app: &str,
+        record: RebuildRecord,
+    ) -> Result<Option<String>, Error>;
+    /// Replaces the record: a temporary file, flushed to disk, then a rename. None removes it.
+    fn write_rebuild_record(
+        &self,
+        app: &str,
+        record: RebuildRecord,
+        text: Option<&str>,
+    ) -> Result<(), Error>;
+    /// The programs that have a folder of `sysup rebuild` in sysup's state folder.
+    fn recorded_rebuilds(&self) -> Result<Vec<String>, Error>;
+    /// Copies the regular files of the manifest's folder into the fresh folder `sources` of the
+    /// program's cache folder (one left by an earlier run is removed first) and gives the cache
+    /// folder's path. A folder that holds anything else, more than 64 files, a file above 1 MiB,
+    /// a file named `download` or no manifest is an error.
+    fn fresh_sources(&self, app: &str, manifest: &str, download: &str) -> Result<String, Error>;
+    /// Removes the folder `sources` of the program's cache folder; a missing one is no error.
+    fn remove_sources(&self, app: &str) -> Result<(), String>;
+    /// Writes the body of an HTTP 200 answer into the file at `path`; reading stops after `limit` +
+    /// 1 bytes, and the whole call ends within `time`. Gives the bytes written.
+    fn fetch_to(
+        &self,
+        url: &str,
+        path: &str,
+        limit: u64,
+        time: Duration,
+    ) -> Result<u64, FetchFailure>;
+    /// Runs a program in `folder` in the caller's environment, its whole output in the file `log`,
+    /// which is replaced; at the limit it is ended with everything it started.
+    fn run_logged(
+        &self,
+        call: &Call,
+        folder: &str,
+        log: &str,
+        limit: Duration,
+    ) -> Result<(), LoggedFailure>;
 }
 
 /// A file in sysup's folder for fetched files.
@@ -168,6 +239,18 @@ pub enum FetchFailure {
     CertificateNotAccepted(String),
     /// The folder or the file could not be made or written.
     NotStored(String),
+}
+
+/// How a program with a log did not end well; `last_line` is the log's last line that is not blank,
+/// cleaned, and empty when there is none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoggedFailure {
+    /// The log could not be made or the program could not be run: why, cleaned.
+    NotRun(String),
+    /// It ended with another status than 0.
+    Failed { status: String, last_line: String },
+    /// It ran past the limit and was ended.
+    TimeLimit { last_line: String },
 }
 
 /// Why `output_up_to` gives no text.
@@ -192,6 +275,10 @@ pub struct RealHost {
     recipes_dir: Result<PathBuf, Error>,
     /// `$XDG_CACHE_HOME/sysup/aur`, or `~/.cache/sysup/aur`: the recipes' build folders.
     builds_dir: Result<PathBuf, Error>,
+    /// `$XDG_STATE_HOME/sysup/rebuild`, or `~/.local/state/sysup/rebuild`: a folder per program.
+    rebuild_state_dir: Result<PathBuf, Error>,
+    /// `$XDG_CACHE_HOME/sysup/rebuild`, or `~/.cache/sysup/rebuild`: a folder per program.
+    rebuild_cache_dir: Result<PathBuf, Error>,
 }
 
 impl RealHost {
@@ -205,13 +292,20 @@ impl RealHost {
             .tls_config(tls)
             .build();
         let cache = sysup_dir("XDG_CACHE_HOME", ".cache");
+        let state = sysup_dir("XDG_STATE_HOME", ".local/state");
+        let inside = |dir: &Result<PathBuf, Error>, folder: &str| {
+            dir.as_ref()
+                .map(|dir| dir.join(folder))
+                .map_err(Error::clone)
+        };
         RealHost {
             agent: ureq::Agent::new_with_config(config),
-            fetched_dir: cache.clone().map(|dir| dir.join(FETCHED_FOLDER)),
+            fetched_dir: inside(&cache, FETCHED_FOLDER),
             fetched_lock: OnceCell::new(),
-            recipes_dir: sysup_dir("XDG_STATE_HOME", ".local/state")
-                .map(|dir| dir.join(RECIPES_FOLDER)),
-            builds_dir: cache.map(|dir| dir.join(RECIPES_FOLDER)),
+            recipes_dir: inside(&state, RECIPES_FOLDER),
+            builds_dir: inside(&cache, RECIPES_FOLDER),
+            rebuild_state_dir: inside(&state, REBUILDS_FOLDER),
+            rebuild_cache_dir: inside(&cache, REBUILDS_FOLDER),
         }
     }
 
@@ -222,15 +316,25 @@ impl RealHost {
             fetched_dir: Ok(folder.join("cache").join(FETCHED_FOLDER)),
             recipes_dir: Ok(folder.join("state").join(RECIPES_FOLDER)),
             builds_dir: Ok(folder.join("cache").join(RECIPES_FOLDER)),
+            rebuild_state_dir: Ok(folder.join("state").join(REBUILDS_FOLDER)),
+            rebuild_cache_dir: Ok(folder.join("cache").join(REBUILDS_FOLDER)),
             ..RealHost::new()
         }
     }
 
-    /// The folder of the recipe `name` in the state folder, made private when missing.
+    /// Where the recipe `name` has its folder in the state folder.
     fn recipe_folder(&self, name: &str) -> Result<PathBuf, Error> {
-        let folder = self.recipes_dir.clone()?.join(one_path_part(name)?);
-        make_private_folder(&folder)?;
-        Ok(folder)
+        Ok(self.recipes_dir.clone()?.join(one_path_part(name)?))
+    }
+
+    /// Where the rebuilt program `app` has its folder in the state folder.
+    fn rebuild_state(&self, app: &str) -> Result<PathBuf, Error> {
+        Ok(self.rebuild_state_dir.clone()?.join(one_path_part(app)?))
+    }
+
+    /// Where the rebuilt program `app` has its folder in the cache folder.
+    fn rebuild_cache(&self, app: &str) -> Result<PathBuf, Error> {
+        Ok(self.rebuild_cache_dir.clone()?.join(one_path_part(app)?))
     }
 
     /// `$XDG_STATE_HOME/sysup`, or `~/.local/state/sysup` when that is unset, empty or relative.
@@ -413,25 +517,12 @@ impl Host for RealHost {
             let lock = lock_folder(&dir).map_err(not_stored)?;
             let _ = self.fetched_lock.set(lock);
         }
-        let path = dir.join(name);
-        let shown = cleaned(path.display());
-        // No redirect is followed: the repository answers 200 itself, and a 3xx is no answer.
-        let request = self.agent.get(url).config().max_redirects(0).build();
-        let mut answer = request.call().map_err(fetch_failure)?;
-        match answer.status().as_u16() {
-            200 => {}
-            status => return Err(FetchFailure::NoAnswer(format!("HTTP {status}"))),
-        }
-        let size = fs::File::create(&path)
-            .map_err(|e| FetchFailure::NotStored(cleaned(e)))
-            .and_then(|mut file| store_limited(answer.body_mut().as_reader(), &mut file, limit))
-            .map_err(|failed| match failed {
-                FetchFailure::NotStored(e) => {
-                    FetchFailure::NotStored(format!("could not write {shown} ({e})"))
-                }
-                no_answer => no_answer,
-            })?;
-        Ok(Fetched { path: shown, size })
+        let path = path_text(&dir.join(name)).map_err(not_stored)?;
+        let size = self.fetch_to(url, &path, limit, NETWORK_TIME_LIMIT)?;
+        Ok(Fetched {
+            path: cleaned(path),
+            size,
+        })
     }
 
     fn remove_fetched(&self, name: &str) -> Result<(), String> {
@@ -455,7 +546,7 @@ impl Host for RealHost {
     }
 
     fn recipe_clone(&self, name: &str) -> Result<String, Error> {
-        path_text(&self.recipe_folder(name)?.join(CLONE_FOLDER))
+        clone_in(&self.recipe_folder(name)?)
     }
 
     fn read_recipe_record(
@@ -463,19 +554,7 @@ impl Host for RealHost {
         name: &str,
         record: RecipeRecord,
     ) -> Result<Option<String>, Error> {
-        let path = self
-            .recipes_dir
-            .clone()?
-            .join(one_path_part(name)?)
-            .join(record.file_name());
-        match fs::read_to_string(&path) {
-            Ok(text) => Ok(Some(text)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(Error::new(cleaned(format!(
-                "could not read {} ({e})",
-                path.display()
-            )))),
-        }
+        read_record(&self.recipe_folder(name)?, record.file_name())
     }
 
     fn write_recipe_record(
@@ -484,73 +563,18 @@ impl Host for RealHost {
         record: RecipeRecord,
         text: Option<&str>,
     ) -> Result<(), Error> {
-        let Some(text) = text else {
-            let path = self
-                .recipes_dir
-                .clone()?
-                .join(one_path_part(name)?)
-                .join(record.file_name());
-            return match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(Error::new(cleaned(format!(
-                    "could not remove {} ({e})",
-                    path.display()
-                )))),
-            };
-        };
-        let folder = self.recipe_folder(name)?;
-        let path = folder.join(record.file_name());
-        let temp = folder.join(format!("{}.new", record.file_name()));
-        fs::File::create(&temp)
-            .and_then(|mut file| {
-                file.write_all(text.as_bytes())?;
-                file.sync_all()
-            })
-            .and_then(|()| fs::rename(&temp, &path))
-            .map_err(|e| Error::new(cleaned(format!("could not write {} ({e})", path.display()))))
+        write_record(&self.recipe_folder(name)?, record.file_name(), text)
     }
 
     fn recorded_recipes(&self) -> Result<Vec<String>, Error> {
-        let dir = self.recipes_dir.clone()?;
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => {
-                return Err(Error::new(cleaned(format!(
-                    "could not read the folder {} ({e})",
-                    dir.display()
-                ))));
-            }
-        };
-        let mut names: Vec<String> = entries
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .collect();
-        names.sort();
-        Ok(names)
+        folders_in(&self.recipes_dir.clone()?)
     }
 
     fn fresh_build_folder(&self, name: &str, files: &Recipe) -> Result<String, Error> {
         let builds = self.builds_dir.clone()?;
         make_private_folder(&builds)?;
         let folder = builds.join(one_path_part(name)?);
-        let failed = |what: &str, path: &Path, e: io::Error| {
-            Error::new(cleaned(format!(
-                "could not {what} {} ({e})",
-                path.display()
-            )))
-        };
-        match fs::remove_dir_all(&folder) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(failed("remove the earlier build folder", &folder, e)),
-        }
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&folder)
-            .map_err(|e| failed("make the build folder", &folder, e))?;
+        make_fresh_folder(&folder, "build folder")?;
         for (file_name, file) in files {
             let path = folder.join(one_path_part(file_name)?);
             fs::OpenOptions::new()
@@ -559,25 +583,244 @@ impl Host for RealHost {
                 .mode(if file.executable { 0o755 } else { 0o644 })
                 .open(&path)
                 .and_then(|mut out| out.write_all(file.text.as_bytes()))
-                .map_err(|e| failed("write", &path, e))?;
+                .map_err(|e| could_not("write", &path, &e))?;
         }
         path_text(&folder)
     }
 
     fn remove_build_folder(&self, name: &str) -> Result<(), String> {
-        let folder = self
-            .builds_dir
+        self.builds_dir
             .clone()
             .and_then(|dir| Ok(dir.join(one_path_part(name)?)))
-            .map_err(|e| e.to_string())?;
-        match fs::remove_dir_all(&folder) {
+            .and_then(|folder| remove_folder(&folder, "remove the build folder"))
+            .map_err(|e| e.to_string())
+    }
+
+    fn rebuild_clone(&self, app: &str) -> Result<String, Error> {
+        clone_in(&self.rebuild_state(app)?)
+    }
+
+    fn read_rebuild_record(
+        &self,
+        app: &str,
+        record: RebuildRecord,
+    ) -> Result<Option<String>, Error> {
+        read_record(&self.rebuild_state(app)?, record.file_name())
+    }
+
+    fn write_rebuild_record(
+        &self,
+        app: &str,
+        record: RebuildRecord,
+        text: Option<&str>,
+    ) -> Result<(), Error> {
+        write_record(&self.rebuild_state(app)?, record.file_name(), text)
+    }
+
+    fn recorded_rebuilds(&self) -> Result<Vec<String>, Error> {
+        folders_in(&self.rebuild_state_dir.clone()?)
+    }
+
+    fn fresh_sources(&self, app: &str, manifest: &str, download: &str) -> Result<String, Error> {
+        let folder = self.rebuild_cache(app)?;
+        make_private_folder(&folder)?;
+        let sources = folder.join(SOURCES_FOLDER);
+        make_fresh_folder(&sources, "source folder")?;
+        copy_sources(Path::new(manifest), download, &sources)?;
+        path_text(&folder)
+    }
+
+    fn remove_sources(&self, app: &str) -> Result<(), String> {
+        self.rebuild_cache(app)
+            .and_then(|folder| remove_folder(&folder.join(SOURCES_FOLDER), "remove"))
+            .map_err(|e| e.to_string())
+    }
+
+    fn fetch_to(
+        &self,
+        url: &str,
+        path: &str,
+        limit: u64,
+        time: Duration,
+    ) -> Result<u64, FetchFailure> {
+        // No redirect is followed: the server answers 200 itself, and a 3xx is no answer.
+        let request = self.agent.get(url).config();
+        let request = request.timeout_global(Some(time)).max_redirects(0).build();
+        let mut answer = request.call().map_err(fetch_failure)?;
+        match answer.status().as_u16() {
+            200 => {}
+            status => return Err(FetchFailure::NoAnswer(format!("HTTP {status}"))),
+        }
+        fs::File::create(path)
+            .map_err(|e| FetchFailure::NotStored(cleaned(e)))
+            .and_then(|mut file| store_limited(answer.body_mut().as_reader(), &mut file, limit))
+            .map_err(|failed| match failed {
+                FetchFailure::NotStored(e) => {
+                    FetchFailure::NotStored(format!("could not write {} ({e})", cleaned(path)))
+                }
+                no_answer => no_answer,
+            })
+    }
+
+    fn run_logged(
+        &self,
+        call: &Call,
+        folder: &str,
+        log: &str,
+        limit: Duration,
+    ) -> Result<(), LoggedFailure> {
+        let file = fs::File::create(log).map_err(|e| {
+            LoggedFailure::NotRun(could_not("write", Path::new(log), &e).to_string())
+        })?;
+        let ended = child::run_with_log(command(call).current_dir(folder), &file, limit)
+            .map_err(|e| LoggedFailure::NotRun(cleaned(e)))?;
+        let last_line = || {
+            fs::File::open(log)
+                .map(|log| cleaned(last_line(log)))
+                .unwrap_or_default()
+        };
+        match ended {
+            Some(status) if status.success() => Ok(()),
+            Some(status) => Err(LoggedFailure::Failed {
+                status: status.to_string(),
+                last_line: last_line(),
+            }),
+            None => Err(LoggedFailure::TimeLimit {
+                last_line: last_line(),
+            }),
+        }
+    }
+}
+
+/// The error "could not WHAT PATH (why)", cleaned.
+fn could_not(what: &str, path: &Path, e: &dyn fmt::Display) -> Error {
+    Error::new(cleaned(format!(
+        "could not {what} {} ({e})",
+        path.display()
+    )))
+}
+
+/// The folder for a recipe's clone inside `folder`, which is made private when missing.
+fn clone_in(folder: &Path) -> Result<String, Error> {
+    make_private_folder(folder)?;
+    path_text(&folder.join(CLONE_FOLDER))
+}
+
+/// The text of a record's file in `folder`; None when there is no such file.
+fn read_record(folder: &Path, file_name: &str) -> Result<Option<String>, Error> {
+    let path = folder.join(file_name);
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(could_not("read", &path, &e)),
+    }
+}
+
+/// Replaces a record's file in `folder`, which is made private when missing: a temporary file,
+/// flushed to disk, then a rename. None removes the file; a missing one is no error.
+fn write_record(folder: &Path, file_name: &str, text: Option<&str>) -> Result<(), Error> {
+    let path = folder.join(file_name);
+    let Some(text) = text else {
+        return match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(cleaned(format!(
-                "could not remove the build folder {} ({e})",
+            Err(e) => Err(could_not("remove", &path, &e)),
+        };
+    };
+    make_private_folder(folder)?;
+    let temp = folder.join(format!("{file_name}.new"));
+    fs::File::create(&temp)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temp, &path))
+        .map_err(|e| could_not("write", &path, &e))
+}
+
+/// The names of the folders in `dir`, in order; none when `dir` is missing.
+fn folders_in(dir: &Path) -> Result<Vec<String>, Error> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(could_not("read the folder", dir, &e)),
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// Makes the folder (mode 700) empty: one left by an earlier run is removed first.
+fn make_fresh_folder(folder: &Path, what: &str) -> Result<(), Error> {
+    remove_folder(folder, &format!("remove the earlier {what}"))?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(folder)
+        .map_err(|e| could_not(&format!("make the {what}"), folder, &e))
+}
+
+/// Removes a folder with everything in it; a missing one is no error. The error starts with
+/// "could not WHAT".
+fn remove_folder(folder: &Path, what: &str) -> Result<(), Error> {
+    match fs::remove_dir_all(folder) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(could_not(what, folder, &e)),
+    }
+}
+
+/// Copies every entry of the manifest's folder, with its mode, into `to`; the first one that a
+/// rebuild does not take, or a folder without the manifest, is an error.
+fn copy_sources(manifest: &Path, download: &str, to: &Path) -> Result<(), Error> {
+    let missing = || {
+        Error::new(cleaned(format!(
+            "there is no manifest {}",
+            manifest.display()
+        )))
+    };
+    let (folder, manifest_name) = manifest
+        .parent()
+        .zip(manifest.file_name())
+        .ok_or_else(missing)?;
+    let unread = |e: io::Error| could_not("read the manifest's folder", folder, &e);
+    let mut manifest_found = false;
+    for (index, entry) in fs::read_dir(folder).map_err(unread)?.enumerate() {
+        let entry = entry.map_err(unread)?;
+        if index >= SOURCES_LIMIT {
+            return Err(Error::new(cleaned(format!(
+                "the manifest's folder {} holds more than {SOURCES_LIMIT} files",
                 folder.display()
-            ))),
+            ))));
         }
+        let (name, path) = (entry.file_name(), entry.path());
+        // The metadata of a link is the link's own.
+        let found = entry.metadata().map_err(unread)?;
+        let why = if !found.is_file() {
+            Some("is not a regular file")
+        } else if found.len() > SOURCE_SIZE_LIMIT {
+            Some("is larger than 1 MiB")
+        } else if name == download {
+            Some("has the name of the file to download")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Err(Error::new(cleaned(format!(
+                "{} in the manifest's folder {why}",
+                path.display()
+            ))));
+        }
+        fs::copy(&path, to.join(&name)).map_err(|e| could_not("copy", &path, &e))?;
+        manifest_found |= name == manifest_name;
+    }
+    if manifest_found {
+        Ok(())
+    } else {
+        Err(missing())
     }
 }
 
@@ -880,6 +1123,59 @@ mod tests {
             Err(FetchFailure::NoAnswer("HTTP 302".to_string()))
         );
         assert_eq!(server.asked(), ["GET /omarchy.db HTTP/1.1"]);
+    }
+
+    #[test]
+    fn a_download_to_a_path_is_stored_up_to_one_byte_past_its_limit_and_follows_no_redirect() {
+        let path = scratch("fetch_to").join("meet.deb");
+        let path = path.to_str().unwrap();
+        let get = |answer: &'static [u8], limit| {
+            let server = LocalServer::start(answer);
+            let url = format!("http://127.0.0.1:{}/meet.deb", server.port);
+            let size = RealHost::new().fetch_to(&url, path, limit, Duration::from_secs(20));
+            assert_eq!(server.asked(), ["GET /meet.deb HTTP/1.1"]);
+            size
+        };
+        let whole = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n12345";
+        assert_eq!(get(whole, 5), Ok(5));
+        assert_eq!(fs::read(path).unwrap(), b"12345");
+        assert_eq!(get(whole, 3), Ok(4));
+        assert_eq!(fs::read(path).unwrap(), b"1234");
+        let moved = b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        assert_eq!(
+            get(moved, 5),
+            Err(FetchFailure::NoAnswer("HTTP 302".to_string()))
+        );
+        // The server ends the connection before the whole file is there.
+        let cut = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n12345";
+        let failed = get(cut, 9);
+        assert!(
+            matches!(failed, Err(FetchFailure::NoAnswer(_))),
+            "{failed:?}"
+        );
+    }
+
+    #[test]
+    fn a_download_that_stalls_is_given_up_at_its_own_time_limit() {
+        let path = scratch("fetch_stalls").join("meet.deb");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/meet.deb", listener.local_addr().unwrap());
+        // It sends the start of the file and then nothing, until the client goes away.
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let start = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n123";
+            stream.write_all(start).unwrap();
+            let _ = io::copy(&mut stream, &mut io::sink());
+        });
+        let started = std::time::Instant::now();
+        let limit = Duration::from_millis(500);
+        let failed = RealHost::new().fetch_to(&url, path.to_str().unwrap(), 9, limit);
+        assert!(
+            matches!(failed, Err(FetchFailure::NoAnswer(_))),
+            "{failed:?}"
+        );
+        assert!(started.elapsed() < NETWORK_TIME_LIMIT / 2);
+        server.join().unwrap();
     }
 
     #[test]

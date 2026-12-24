@@ -7,7 +7,8 @@ pacman repository that is not on the system's list, each checked against that re
 list and its maker's signature, and programs built here from a recipe of the AUR, Arch's user
 repository, by itself only when the newest recipe changed nothing but its version and its
 checksums and has been on the AUR for seven times 24 hours (`--latest` drops that wait for the
-programs it names).
+programs it names). And it builds a Flatpak program that was built here from its maker's `.deb`
+again when the maker has published another one.
 
 It is for a machine whose pacman server list (`/etc/pacman.d/mirrorlist`) names exactly one
 server: the [Arch Linux Archive](https://archive.archlinux.org/)'s snapshot of one day, such as
@@ -25,22 +26,23 @@ moves the day in that line; pacman does the rest.
 |---|---|---|
 | `sysup day` | Moves the snapshot day to today minus seven, unless something holds it | `packages: the snapshot day moves 2026/11/27 -> 2026/11/28` |
 | `sysup flatpak` | Updates every installed Flatpak program whose new build passes every check, then the runtimes | `flatpak: org.mozilla.firefox updated (d057114ba98d -> 1a2b3c4d5e6f), same permissions` |
-| `sysup status` | Says what `day` and `flatpak` would do and repeats the held and waiting lines of the last `aur` run; changes nothing and calls no `sudo` | `packages: the snapshot day would move 2026/11/27 -> 2026/11/28` |
+| `sysup status` | Says what `day` and `flatpak` would do, repeats the held and waiting lines of the last `aur` run and the line of a `rebuild` run that did not end well; changes nothing and calls no `sudo` | `packages: the snapshot day would move 2026/11/27 -> 2026/11/28` |
 | `sysup news` | Prints the unread items of Arch's news feed, oldest first | `== 2026-10-21  Update to php ≥ 8.5.12 and/or php-legacy ≥ 8.3.36 to prevent remote code execution` |
 | `sysup ack` | Marks every item of the feed as read and names each item it newly marks | `news: marked as read: 2026-10-21 "Update to php ≥ 8.5.12 …"` |
 | `sysup package --repo URL --db NAME --keyring FILE PACKAGE…` | Updates each named package from that repository when its new build is a week old and passes every check (see below) | `package omaview: 0.1.2-1 -> 0.1.3-1 installed` |
 | `sysup aur [--latest] PACKAGE…` | Builds and installs each named package from its AUR recipe when the newest recipe differs from the confirmed one only in its version and checksums and has been on the AUR for seven times 24 hours; `--latest` drops the seven days (see below) | `enpass-bin: 6.12.6.2258-1 -> 6.12.7.2300-1` |
 | `sysup aur diff PACKAGE` | Shows what changed between the confirmed recipe and the newest one, and notes that newest commit as the one `accept` takes; changes nothing else | `--- PKGBUILD: confirmed line 9, newest line 9` |
 | `sysup aur accept PACKAGE COMMIT` | Confirms that commit of the recipe when it is the one `diff` showed last; builds nothing | `enpass-bin: 3e1f4f2… is the confirmed recipe now; nothing is built now: …` |
+| `sysup rebuild --recipe NAME --from PREFIX --manifest FILE APP_ID` | Builds and installs a Flatpak program again that was built here from its maker's `.deb`, when its AUR recipe names another `.deb` than the installed build was made from (see below) | `rebuild org.example.Meet: 245.0.0.beta001-1 is up to date` |
 
-Only `package` and `aur` take options; there is no settings file and there are no environment
-switches. Any other command line prints a two-line usage text and ends with exit code 2.
+Only `package`, `aur` and `rebuild` take options; there is no settings file and there are no
+environment switches. Any other command line prints a two-line usage text and ends with exit code 2.
 
 Exit codes: 0 when the work is done, when there is nothing to do, and when something is held.
 1 for an error: the server list is not in the form above, a file could not be read or written,
 a called program failed, `news` or `ack` could not read the feed, or a bug, which ends with the
-one line `sysup stopped on a bug: …`. The outcomes of `package` and `aur` are listed in their
-sections.
+one line `sysup stopped on a bug: …`. The outcomes of `package`, `aur` and `rebuild` are listed in
+their sections.
 
 ## The rules
 
@@ -107,7 +109,7 @@ without Wayland; a build that drops `!~/.ssh` next to `home` reads `~/.ssh`; a b
 from the installed one:
 
 1. Its remote is not signed (`flatpak remotes` lists `no-gpg-verify` for it): the program is a
-   local build and is skipped; it is updated by hand.
+   local build and is skipped; it is updated by `sysup rebuild` or by hand.
 2. `flatpak remote-info --commit=COMMIT` shows an `End-of-life` line: held, because Flatpak
    would put the replacing program in without a look.
 3. The new build's `Date:` is older than the installed build's: held, because `--commit=`
@@ -383,6 +385,105 @@ your own configuration and environment for everything but the five folders of st
 for `package`, a program that runs as your user can change
 the clone or the build folder before `makepkg` or `pacman` reads them.
 
+## Flatpak programs built from a maker's `.deb`
+
+Some makers ship a program for Linux only as a `.deb`. Such a program can still run as a Flatpak,
+in the same sandbox as the others, when you build it yourself with `flatpak-builder`. Flatpak
+knows such a build only from a local folder that is not signed, so `sysup flatpak` skips it, and
+nothing notices a new release. `sysup rebuild` does:
+
+```
+sysup rebuild --recipe example-meet --from https://download.example.org/ --manifest "$HOME/.config/meet/org.example.Meet.yml" org.example.Meet
+```
+
+`APP_ID`, the last word, is the program's Flatpak id. `--recipe` is the program's recipe on the
+AUR. Its maintainer writes each release of the maker into it: the version, the address of the
+`.deb` and its checksum. sysup reads these three values as text. It never runs the recipe and
+never calls `makepkg`. `--from` is how the address must start: `https://`, a host, `/`, then any
+path. A recipe that one day names another server is not followed. `--manifest` is the absolute
+path of the `flatpak-builder` manifest. The files beside it in its folder, such as a start script,
+belong to the build. The options may come in any order, before the id.
+
+The manifest takes the `.deb` as a local file that has the recipe's name, and gives no checksum
+for it, because sysup has checked the file before the build starts:
+
+```
+sources:
+  - type: file
+    path: example-meet.deb
+```
+
+One run does this:
+
+1. `flatpak info --user --show-commit APP_ID` gives the commit of the installed build. A program
+   that is not installed for your user is left alone: this command only updates.
+2. `git` fetches the recipe's branch from the AUR, under the limits `aur` has, into a clone of its
+   own in `$XDG_STATE_HOME/sysup/rebuild/APP_ID/` (`~/.local/state/sysup/rebuild/…` when that is
+   unset, empty or relative). `sysup aur` never sees it. After a fetch that failed, the AUR's
+   query tells a recipe that is gone from a server that did not answer.
+3. The three values are read from the `PKGBUILD` of the newest commit. The version is read as
+   `aur` reads it, a `PKGBUILD` with `<<` in it is not read at all, and there must be exactly one
+   line `source_x86_64=(VALUE)` and one line `sha256sums_x86_64=(VALUE)`, each from the first
+   column and with one value in matching quotes or none. The address starts with `--from`, holds
+   only letters, digits and `. _ ~ + % / : -`, has no part `..`, is at most 2,000 bytes long and
+   ends in `.deb`. The checksum is 64 hexadecimal digits.
+4. sysup records the checksum of the `.deb` its last build was made from, that release's version
+   and the commit the build installed. When the recipe names the same checksum and the installed
+   commit is the recorded one, the program is up to date. In every other case it is built: also
+   when you built it by hand, and also when the maker went back to an older release. Versions are
+   not compared.
+5. The regular files of the manifest's folder are copied into a fresh folder,
+   `$XDG_CACHE_HOME/sysup/rebuild/APP_ID/sources` (`~/.cache/sysup/rebuild/…`), that only you can
+   enter. The folder may hold at most 64 files of at most 1 MiB each, no link, no folder and no
+   file with the name the `.deb` gets.
+6. The `.deb` is downloaded into the same folder: at most 1 GiB in at most 15 minutes. No redirect
+   is followed, and a certificate the system does not accept is an error. `sha256sum` of the file
+   must be the recipe's checksum.
+7. `flatpak-builder --user --install --force-clean` builds and installs the program, as your user
+   and with your environment. Its output goes into `build.log` beside the sources, which each run
+   replaces. It has 30 minutes; then it is ended together with everything it started. Ctrl+C ends
+   sysup, but not a build that already runs. Its own folders, `state` and `build`, stay between
+   runs.
+8. `flatpak info` must now give another commit than before. Then the build is recorded.
+9. The folder with the sources and the `.deb` is removed, whatever the outcome.
+
+`rebuild` calls no `sudo`. It ends with one line:
+
+| Line | Exit code |
+|---|---|
+| `rebuild org.example.Meet: not installed, nothing to update` | 0 |
+| `rebuild org.example.Meet: 245.0.0.beta001-1 is up to date` | 0 |
+| `rebuild org.example.Meet: 244.0.0.beta003-1 -> 245.0.0.beta001-1 installed; a running org.example.Meet keeps its old build until it is started again` | 0 |
+| `rebuild org.example.Meet: 245.0.0.beta001-1 installed (the build before was not made by sysup); a running org.example.Meet keeps its old build until it is started again` | 0 |
+| `rebuild org.example.Meet: the AUR did not answer (…); nothing changed` | 0 |
+| `rebuild org.example.Meet: download.example.org did not answer for the .deb (…); nothing changed` | 0 |
+| `rebuild org.example.Meet: NOT UPDATED: …`, naming what failed | 1 |
+
+`NOT UPDATED` stands for a recipe the AUR no longer has or that does not read as in step 3, a
+manifest's folder that is not as in step 5, a failed TLS connection, a `.deb` that is too large,
+could not be stored or has another checksum, a build that failed or ran out of time (the line
+names its status, the last line of its log and the log), a build that left the installed program
+as it was, and a called program that failed. The record stays as it was, so the next run tries
+again. A source folder that could not be removed adds `; could not remove PATH (why)` to the line,
+and a line for `sysup status` that could not be stored is named the same way; both end with exit
+code 1.
+
+`sysup status` repeats the line of each program whose last run ended with `did not answer` or
+`NOT UPDATED`, until a later run ends well. It asks no server for that.
+
+**No seven days' wait, and no switch for one.** A program that needs this command talks to its
+maker's service, and such a service stops accepting old releases. With a new release every week
+the newest recipe is almost never seven days old, so a wait would leave the program stale for
+good.
+
+**What it cannot protect against.** Whoever holds the recipe's AUR account writes the address and
+the checksum both. The checksum proves only that the download is the file the recipe names, and
+`--from` keeps the download on the maker's server: choose a start that only the maker can put
+files under. A bad release from the maker is built the day the recipe names it. The manifest's
+build commands run as your user inside `flatpak-builder`'s sandbox, on whatever the `.deb` holds.
+And as for `package` and `aur`, a program that runs as your user can change the files before they
+are built.
+
 ## The read mark
 
 `ack` writes the identity of every item of the feed to `$XDG_STATE_HOME/sysup/news_seen`
@@ -401,12 +502,13 @@ says so.
 `sudo` are `sudo -v`, `/usr/bin/install` and `/usr/bin/mv` (the one write of the server list),
 `/usr/bin/flatpak update` for system-wide programs and runtimes, and `/usr/bin/pacman -U` for a
 package file that passed every check of `package` or that `aur` built; `sudo` may ask for a
-password on the terminal. `makepkg` always runs as you.
+password on the terminal. `makepkg` and `flatpak-builder` always run as you.
 
 The intended order in an update run: `sysup day` before `sudo pacman -Syu` (pacman waits for
 it), `sysup flatpak` and `sysup package …` as steps of their own, `sysup aur …` after
-`sudo pacman -Syu` so that a program is built against the upgraded system, and `sysup status` as
-the last command, so the run ends with what is held.
+`sudo pacman -Syu` so that a program is built against the upgraded system, `sysup rebuild …` after
+`sysup flatpak` and never beside it, because both change your user's Flatpak installation, and
+`sysup status` as the last command, so the run ends with what is held or was not rebuilt.
 
 ## When something is held
 
@@ -421,7 +523,7 @@ the last command, so the run ends with what is held.
   one …`, and `flatpak: HELD REF: the remote marks it as ended and names a replacement …` for a
   runtime: look before you update by hand.
 - `flatpak: SKIPPED ID: …`: a local build, or the remote did not answer. A local build is updated
-  by hand; otherwise the next run tries again.
+  by `sysup rebuild` or by hand; otherwise the next run tries again.
 - `flatpak: NOT UPDATED ID: …`: Flatpak took no new build, as for a masked or pinned program.
   Nothing to do unless you meant to update it.
 - `package NAME: … is younger than a week …` or `… did not answer …`: nothing to do; a later
@@ -446,6 +548,10 @@ the last command, so the run ends with what is held.
   `git` in the clone and build it by hand.
 - `NAME: NOT UPDATED: …`: the named step failed; nothing was installed (or the install itself
   failed) and the confirmed commit is as it was.
+- `rebuild ID: … did not answer …`: nothing to do; the next run tries again.
+- `rebuild ID: NOT UPDATED: …`: the named step failed. For a failed build read the log the line
+  names. For a recipe that does not read, or that names an address outside `--from`, read the
+  recipe on the AUR; when the maker really moved the file, change `--from`.
 
 ## Build and test
 
@@ -464,20 +570,25 @@ and package texts around them are made up. For `aur`: the files of
 eleven commits of the three real recipes above (`tests/fixtures/aur/NAME/COMMIT/`), six pairs of
 neighbouring commits, each maintainer's name and address left out the same way on both sides of
 a pair; the rule passes each recipe's newest release of version and checksums and holds the first
-pair, going back, that changed more (`src/recipe.rs`, beside the rule's table of cases). The
-commands are tested
+pair, going back, that changed more (`src/recipe.rs`, beside the rule's table of cases). For
+`rebuild`: one `PKGBUILD` in the form of a real one, every name, address and checksum in it made
+up. The commands are tested
 from start to end against a made-up machine (`src/flow_tests.rs`, `src/flow_tests/package.rs`,
 `src/flow_tests/aur.rs`, where git runs for real on a recipe repository in the test's own
-folder), and the reviews' tests live beside them (`src/flow_tests/review_a.rs`, `review_b.rs`,
-`review_c.rs`, `review_r2.rs`, `review_package.rs`). One test builds a one-file recipe with the
+folder, and `src/flow_tests/rebuild.rs`, where the folders, the records and the build's log are
+real as well and a shell script runs in place of `flatpak-builder`), and the reviews' tests live
+beside them (`src/flow_tests/review_a.rs`, `review_b.rs`, `review_c.rs`, `review_r2.rs`,
+`review_package.rs`). One test builds a one-file recipe with the
 real `makepkg` and is left out of a plain `cargo test`, as it needs Arch:
 `cargo test real_makepkg -- --ignored`. The
 end-of-life texts are real answers of `flatpak remote-info` from Flathub for two ended runtimes,
 a renamed program and a current one. Outside the tests, clippy rejects
-`unwrap`, `expect` and any indexing or slicing that could panic. The code uses no Linux-only
-interface, so the tests also run on macOS.
+`unwrap`, `expect` and any indexing or slicing that could panic. One interface is Linux-only and
+left out elsewhere, so that the tests also run on macOS: `src/child.rs` makes sysup the parent of
+the processes a build leaves behind, to find and end them at the build's time limit.
 
 Crates: `jiff` (dates, the local time zone, RFC 2822 and RFC 3339 times, `Date:` lines),
-`roxmltree` (the feed's XML), `ureq` (the HTTP requests and the fetches of `package`, with the
-system's certificate store), `rustix` (the check that sysup does not run as root, and the owner
-of the folder for fetched files), `serde_json` (the AUR's answer, which is JSON).
+`roxmltree` (the feed's XML), `ureq` (the HTTP requests and the downloads of `package` and
+`rebuild`, with the system's certificate store), `rustix` (the check that sysup does not run as
+root, the owner of its private folders, and the end of a build at its time limit), `serde_json`
+(the AUR's answer, which is JSON).

@@ -17,7 +17,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 use std::cmp::Ordering;
 
-const GIT: &str = "/usr/bin/git";
+pub(crate) const GIT: &str = "/usr/bin/git";
 /// Runs git with a setting in its environment, and makepkg inside the build folder with its
 /// folders set: makepkg builds in the folder it starts in.
 const ENV: &str = "/usr/bin/env";
@@ -37,7 +37,7 @@ const AUR: &str = "https://aur.archlinux.org";
 const BRANCH: &str = "refs/heads/master";
 /// The most sysup reads of a recipe's file list and of each of its files; the AUR takes no file
 /// larger than 250 KiB.
-const RECIPE_READ_LIMIT: u64 = 1024 * 1024;
+pub(crate) const RECIPE_READ_LIMIT: u64 = 1024 * 1024;
 /// The most runs of differing PKGBUILD lines a HELD line names.
 const NAMED_HUNKS: usize = 5;
 
@@ -215,10 +215,10 @@ fn update_one(host: &impl Host, name: &str, latest: bool) -> Result<PackageEndin
     let clone = host
         .recipe_clone(name)
         .map_err(|e| PackageEnding::not_updated(e.to_string()))?;
-    fetch_recipe(host, &clone, name)?;
+    fetch_recipe(host, &clone, name).map_err(|failed| failed.ending(name))?;
     // Asked after the fetch, so that the AUR's time of the last change covers every commit
     // fetched.
-    let listed = listed_on_aur(host, name)?;
+    let listed = listed_on_aur(host, name).map_err(|failed| failed.ending(name))?;
     let newest = newest_commit(host, &clone).map_err(PackageEnding::not_updated)?;
     let recipe = recipe_at(host, &clone, &newest).map_err(|failed| failed.ending("newest"))?;
     let version = match recipe.get(PKGBUILD).map(|file| split_version(&file.text)) {
@@ -325,17 +325,44 @@ fn versions_differ(host: &impl Host, name: &str, named: &str, newest: &str) -> P
     ))
 }
 
+/// Why the AUR gave no recipe, or no entry for one.
+pub(crate) enum AurFailure {
+    /// git could not make the clone, or the AUR's answer cannot be read.
+    Fault(String),
+    /// The AUR's query did not answer.
+    NoAnswer(String),
+    /// The AUR lists the recipe, but git could not fetch it.
+    NotFetched(String),
+    /// The AUR lists no such package.
+    NotListed,
+}
+
+impl AurFailure {
+    /// The end of the package's turn: only a fault is more than "nothing changed".
+    fn ending(self, name: &str) -> PackageEnding {
+        match self {
+            AurFailure::Fault(why) => PackageEnding::not_updated(why),
+            AurFailure::NoAnswer(why) => {
+                PackageEnding::done(format!("the AUR did not answer ({why}); nothing changed"))
+            }
+            AurFailure::NotFetched(why) => PackageEnding::done(format!(
+                "the AUR did not answer for the recipe ({why}); nothing changed"
+            )),
+            AurFailure::NotListed => PackageEnding::done(format!(
+                "the AUR has no package {name} any more; nothing changed"
+            )),
+        }
+    }
+}
+
 /// Makes the clone when it is missing and fetches the AUR's branch into it. git asks nothing on
 /// the terminal and gives up on a transfer slower than 1000 bytes a second for 30 seconds (on a
-/// TLS handshake that never ends, after its HTTP library's own 300 seconds). A
-/// fetch that fails ends the package's turn with nothing changed; the AUR's query then tells a
-/// package the AUR no longer has (its repository has no branch) from a fetch that did not get
-/// through.
-fn fetch_recipe(host: &impl Host, clone: &str, name: &str) -> Result<(), PackageEnding> {
+/// TLS handshake that never ends, after its HTTP library's own 300 seconds). After a fetch that
+/// failed, the AUR's query tells a package the AUR no longer has (its repository has no branch)
+/// from a fetch that did not get through.
+pub(crate) fn fetch_recipe(host: &impl Host, clone: &str, name: &str) -> Result<(), AurFailure> {
     host.output(&Call::new(GIT, &["init", "--bare", "--quiet", clone]))
-        .map_err(|why| {
-            PackageEnding::not_updated(format!("git init failed for {clone} ({why})"))
-        })?;
+        .map_err(|why| AurFailure::Fault(format!("git init failed for {clone} ({why})")))?;
     let url = format!("{AUR}/{name}.git");
     let branch = format!("+{BRANCH}:{BRANCH}");
     let fetch = Call::new(
@@ -360,9 +387,7 @@ fn fetch_recipe(host: &impl Host, clone: &str, name: &str) -> Result<(), Package
         return Ok(());
     };
     listed_on_aur(host, name)?;
-    Err(PackageEnding::done(format!(
-        "the AUR did not answer for the recipe ({why}); nothing changed"
-    )))
+    Err(AurFailure::NotFetched(why))
 }
 
 /// What the AUR's query says of a package.
@@ -372,19 +397,14 @@ struct AurEntry {
     changed: Timestamp,
 }
 
-/// Asks the AUR about the package. No answer, or no such package, ends the package's turn with
-/// nothing changed; an answer that cannot be read is a fault.
-fn listed_on_aur(host: &impl Host, name: &str) -> Result<AurEntry, PackageEnding> {
+/// Asks the AUR about the package.
+fn listed_on_aur(host: &impl Host, name: &str) -> Result<AurEntry, AurFailure> {
     let url = format!("{AUR}/rpc/v5/info?arg%5B%5D={}", query_escaped(name));
-    let answer = host.get(&url).map_err(|why| {
-        PackageEnding::done(format!("the AUR did not answer ({why}); nothing changed"))
-    })?;
+    let answer = host.get(&url).map_err(AurFailure::NoAnswer)?;
     match listed_in_answer(&answer, name) {
         Ok(Some(listed)) => Ok(listed),
-        Ok(None) => Err(PackageEnding::done(format!(
-            "the AUR has no package {name} any more; nothing changed"
-        ))),
-        Err(why) => Err(PackageEnding::not_updated(format!(
+        Ok(None) => Err(AurFailure::NotListed),
+        Err(why) => Err(AurFailure::Fault(format!(
             "the AUR's answer cannot be read: {why}"
         ))),
     }
@@ -453,7 +473,7 @@ fn listed_in_answer(answer: &str, name: &str) -> Result<Option<AurEntry>, String
 }
 
 /// The commit the clone's branch points to.
-fn newest_commit(host: &impl Host, clone: &str) -> Result<String, String> {
+pub(crate) fn newest_commit(host: &impl Host, clone: &str) -> Result<String, String> {
     let commit = format!("{BRANCH}^{{commit}}");
     let answer = host
         .output(&Call::new(
